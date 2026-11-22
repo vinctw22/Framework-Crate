@@ -525,6 +525,22 @@ fn main() {
         fallback_log("handover: invoked");
         std::process::exit(handover::run(&args[1..]));
     }
+    // Headless task cleanup for the installer and portable users. Runs before
+    // elevation and the single-instance guard; deleting a SYSTEM task still
+    // requires an elevated caller, which reports a clear error otherwise.
+    if args.iter().any(|a| a == "--remove-tasks") {
+        fallback_log("remove-tasks: invoked");
+        match crate::system_info::remove_tasks() {
+            Ok(()) => {
+                fallback_log("remove-tasks: done");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                fallback_log(&format!("remove-tasks: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
     // The release manifest is asInvoker so headless modes can run without
     // UAC. The GUI still needs the EC driver, so relaunch elevated before
     // acquiring the single-instance mutex or initializing the UI.
@@ -1142,6 +1158,24 @@ mod tests {
         });
         cfg.validate();
         assert_eq!(cfg.battery.charge_limit_max_pct.unwrap().value, 25);
+    }
+
+    #[tokio::test]
+    async fn startup_launch_rejected_outside_program_files() {
+        let _guard = app_config_lock();
+        let (mut app, _) = App::new(false);
+        if app.startup_launch_supported {
+            return; // tests run from Program Files on this host
+        }
+        let _ = app.update(Message::StartupLaunchToggled(true));
+        assert!(
+            app.startup_launch_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Program Files")),
+            "{:?}",
+            app.startup_launch_error
+        );
+        assert!(!app.startup_launch_enabled);
     }
 
     #[tokio::test]

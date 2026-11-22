@@ -217,6 +217,9 @@ pub struct App {
     pub config_save_dismissed: bool,
     pub ports_debug: bool,
     pub startup_launch_enabled: bool,
+    /// False for portable copies outside Program Files: they may not register
+    /// a logon task at all.
+    pub startup_launch_supported: bool,
     pub startup_launch_touched: bool,
     pub startup_launch_error: Option<String>,
     pub config_load_warning: Option<String>,
@@ -543,6 +546,7 @@ impl App {
             config_save_dismissed: false,
             ports_debug: false,
             startup_launch_enabled: false,
+            startup_launch_supported: crate::system_info::startup_launch_supported(),
             startup_launch_touched: false,
             startup_launch_error: None,
             start_minimized,

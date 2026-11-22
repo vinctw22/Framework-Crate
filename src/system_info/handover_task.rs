@@ -35,6 +35,7 @@ use parking_lot::RwLock;
 
 use crate::types::{Config, FanControlMode};
 
+use super::location::{ExeLocation, validate_program_files_exe};
 use super::startup_task::{
     cleanup_stale_task_xml, decode_console_bytes, is_elevated, schtasks_output,
     validate_task_command_path, write_task_xml, xml_escape,
@@ -53,11 +54,6 @@ const SIGNOUT_LOG: &str = "Microsoft-Windows-TerminalServices-LocalSessionManage
 /// channel path: `Provider[@Name=...]` must not include `/Operational` or the
 /// subscription silently matches nothing.
 const SIGNOUT_PROVIDER: &str = "Microsoft-Windows-TerminalServices-LocalSessionManager";
-
-/// Directories standard users cannot replace the action exe in.
-/// CSIDL_PROGRAM_FILES / CSIDL_PROGRAM_FILESX86; resolved through the shell
-/// API, never from environment variables a user can override.
-const PROTECTED_EXE_FOLDERS: [i32; 2] = [0x0026, 0x002A];
 
 /// Development escape hatch for running from the build tree. Setting it
 /// accepts that any user who can write the exe can execute code as SYSTEM.
@@ -82,66 +78,6 @@ fn handover_desired(mode: u8) -> bool {
     )
 }
 
-/// Component-wise, case-insensitive "is `path` inside `root`". String
-/// `starts_with` alone would accept `C:\Program Files Evil`.
-fn path_is_under(path: &Path, root: &Path) -> bool {
-    let path = path.to_string_lossy().to_lowercase();
-    let root = root.to_string_lossy().to_lowercase();
-    let root = root.trim_end_matches(['\\', '/']);
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
-}
-
-/// Case-insensitive path equality for canonical Windows paths.
-fn paths_equal_ci(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-}
-
-/// Rejects a path whose DACL grants broad-group write or delete rights.
-fn reject_broad_acl(path: &Path) -> Result<(), String> {
-    let broad = crate::config::has_broad_modify_ace(path)
-        .map_err(|e| format!("cannot verify the ACL of {}: {e}", path.display()))?;
-    if broad {
-        return Err(format!(
-            "{} grants write or delete access to a broad group; refusing to register a SYSTEM task that runs a replaceable exe",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Walks from the exe's directory up to the Program Files root and checks
-/// every object on the way, then the exe itself.
-///
-/// A writable ancestor is enough to replace the whole subtree, so checking
-/// only the exe and its parent is not sufficient. Fail-closed: a query error
-/// aborts registration rather than assuming the path is safe.
-fn check_exe_acl_chain(exe: &Path, root: &Path) -> Result<(), String> {
-    let mut dir = exe
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", exe.display()))?
-        .to_path_buf();
-    loop {
-        reject_broad_acl(&dir)?;
-        if paths_equal_ci(&dir, root) {
-            break;
-        }
-        dir = dir
-            .parent()
-            .ok_or_else(|| {
-                format!(
-                    "{} is not inside the protected root {}",
-                    exe.display(),
-                    root.display()
-                )
-            })?
-            .to_path_buf();
-    }
-    reject_broad_acl(exe)
-}
-
 /// Development escape hatch. Release builds ignore it: honoring a user-set
 /// environment variable would defeat the Program Files gate they rely on.
 fn unprotected_handover_allowed() -> bool {
@@ -158,15 +94,6 @@ fn unprotected_handover_allowed() -> bool {
     }
 }
 
-/// Result of the exe location gate.
-enum ExeLocation {
-    /// Program Files and a clean ACL chain: register the task.
-    Allowed,
-    /// Outside Program Files: deliberately skip without an error. A portable
-    /// install must not emit a warning on every launch.
-    Portable,
-}
-
 /// Checks an action exe a standard user could replace.
 ///
 /// A SYSTEM task that runs a user-writable binary is a privilege escalation:
@@ -174,35 +101,19 @@ enum ExeLocation {
 /// canonical path under Program Files removes the attack, and the fail-closed
 /// broad-group ACL check catches installs whose folder ACLs were loosened.
 ///
-/// A path outside Program Files is an expected `Portable` skip, not an error;
-/// real failures (unresolvable roots, ACL query errors, unsafe ACLs) stay
-/// errors so the caller can warn.
+/// Returns the canonical path on success so the caller registers the same
+/// object it just validated, never the original alias/junction path.
 fn validate_system_exe_location(exe: &Path) -> Result<ExeLocation, String> {
     if unprotected_handover_allowed() {
+        let canonical = std::fs::canonicalize(exe)
+            .map_err(|e| format!("cannot resolve exe path for handover task: {e}"))?;
         tracing::warn!(
             "{ALLOW_UNPROTECTED_ENV} is set: registering a SYSTEM task for {} without the Program Files check",
-            exe.display()
+            canonical.display()
         );
-        return Ok(ExeLocation::Allowed);
+        return Ok(ExeLocation::Allowed(canonical));
     }
-    let canonical = std::fs::canonicalize(exe)
-        .map_err(|e| format!("cannot resolve exe path for handover task: {e}"))?;
-    let mut roots = Vec::with_capacity(PROTECTED_EXE_FOLDERS.len());
-    for csidl in PROTECTED_EXE_FOLDERS {
-        if let Some(dir) = super::startup_task::known_folder(csidl)
-            && let Ok(dir) = std::fs::canonicalize(dir)
-        {
-            roots.push(dir);
-        }
-    }
-    if roots.is_empty() {
-        return Err("cannot resolve a Program Files directory for the handover task".to_string());
-    }
-    let Some(root) = roots.iter().find(|root| path_is_under(&canonical, root)) else {
-        return Ok(ExeLocation::Portable);
-    };
-    check_exe_acl_chain(&canonical, root)?;
-    Ok(ExeLocation::Allowed)
+    validate_program_files_exe(exe)
 }
 
 /// Builds the handover task document. `command` is already quote-wrapped,
@@ -287,7 +198,7 @@ pub(crate) fn build_handover_task(exe: &str, charge_limit: Option<u8>) -> Result
 /// runs in the normal Win32 namespace, so the prefix is stripped; a blind
 /// `strip_prefix(r"\\?\")` would turn `\\?\UNC\...` into the relative
 /// `UNC\...`.
-fn plain_path_for_task(path: &str) -> String {
+pub(super) fn plain_path_for_task(path: &str) -> String {
     // `str::get` keeps the slice on a character boundary; a non-ASCII path
     // must not panic before the prefix check.
     if let Some(prefix) = path.get(..8)
@@ -336,17 +247,17 @@ fn secure_handover_log_dir() -> Result<(), String> {
 /// Registers the handover task (idempotent `/Create /F`, also refreshes the
 /// action path after the exe was moved).
 fn create_handover_task(charge_limit: Option<u8>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve exe path: {e}"))?;
-    match validate_system_exe_location(&exe)? {
-        ExeLocation::Allowed => {}
+    let current = std::env::current_exe().map_err(|e| format!("cannot resolve exe path: {e}"))?;
+    let exe = match validate_system_exe_location(&current)? {
+        ExeLocation::Allowed(path) => path,
         ExeLocation::Portable => {
             tracing::debug!(
                 "handover task skipped: {} is outside Program Files",
-                exe.display()
+                current.display()
             );
             return Ok(());
         }
-    }
+    };
     // Do this before the first handover: a pre-created directory must be
     // re-owned/re-ACLed (or rejected if it is a junction), not trusted.
     if let Err(e) = secure_handover_log_dir() {
@@ -500,27 +411,6 @@ mod tests {
         assert!(!handover_desired(FanControlMode::Disabled.to_u8()));
         assert!(handover_desired(FanControlMode::Manual.to_u8()));
         assert!(handover_desired(FanControlMode::Curve.to_u8()));
-    }
-
-    #[test]
-    fn protected_root_check_is_component_wise_and_case_insensitive() {
-        let root = Path::new(r"C:\Program Files");
-        assert!(path_is_under(
-            Path::new(r"C:\Program Files\App\framework-crate.exe"),
-            root
-        ));
-        assert!(path_is_under(
-            Path::new(r"c:\program files\app\framework-crate.exe"),
-            root
-        ));
-        assert!(!path_is_under(
-            Path::new(r"C:\Program Files Evil\framework-crate.exe"),
-            root
-        ));
-        assert!(!path_is_under(
-            Path::new(r"C:\Users\Jane\framework-crate.exe"),
-            root
-        ));
     }
 
     #[test]

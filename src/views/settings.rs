@@ -142,9 +142,14 @@ pub(crate) fn view_settings(app: &App) -> Element<'_, Message> {
     );
 
     let startup_enabled = app.startup_launch_enabled;
-    let startup_error = app.startup_launch_error.clone();
-    let startup_err_el: Element<'_, Message> = if let Some(err) = startup_error {
-        text(err)
+    let startup_supported = app.startup_launch_supported;
+    let startup_note = if startup_supported {
+        app.startup_launch_error.clone()
+    } else {
+        Some("Needs a protected Program Files install".to_string())
+    };
+    let startup_err_el: Element<'_, Message> = if let Some(note) = startup_note {
+        text(note)
             .size(FONT_SMALL)
             .style(|theme: &iced::Theme| iced::widget::text::Style {
                 color: Some(palette(theme).gray),
@@ -153,12 +158,23 @@ pub(crate) fn view_settings(app: &App) -> Element<'_, Message> {
     } else {
         iced::widget::Space::new().into()
     };
+    let startup_button = if startup_supported {
+        button(text(if startup_enabled { "ON" } else { "OFF" }).size(FONT_BODY))
+            .on_press(Message::StartupLaunchToggled(!startup_enabled))
+            .style(move |theme, status| mode_style(theme, status, startup_enabled))
+    } else if startup_enabled {
+        // A stale task from an installed/custom-path copy can still be
+        // removed from a portable build; only enabling is prohibited.
+        button(text("Remove task").size(FONT_BODY))
+            .on_press(Message::StartupLaunchToggled(false))
+            .style(btn_style)
+    } else {
+        button(text("Unavailable").size(FONT_BODY)).style(btn_style)
+    };
     sw_content = sw_content.push(
         row![
             text("Launch at Startup:").size(FONT_BODY),
-            button(text(if startup_enabled { "ON" } else { "OFF" }).size(FONT_BODY))
-                .on_press(Message::StartupLaunchToggled(!startup_enabled))
-                .style(move |theme, status| mode_style(theme, status, startup_enabled)),
+            startup_button,
             startup_err_el,
         ]
         .spacing(8)

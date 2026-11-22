@@ -15,7 +15,7 @@
 
 每個 [GitHub Release](https://github.com/vinctw22/Framework-Crate/releases) 都會附上安裝程式 `FrameworkCrate-Setup-<version>.exe` 與可攜版 `framework-crate.exe`。建議使用安裝程式：會為所有使用者安裝到 `C:\Program Files\Framework Crate`，之後可從 Windows 設定解除安裝。release notes 會列出該版本變更。
 
-執行安裝程式，或將可攜版 `.exe` 以管理員身分執行。PawnIO 為選用元件，只有 CPU Power 卡片需要；其他功能只要安裝 Framework EC 驅動即可運作。若要使用登出風扇交接，請使用安裝程式或把 exe 放在 Program Files；放在 Downloads／Desktop 的可攜版無法註冊 SYSTEM 工作。建置方式見 [release workflow](.github/workflows/ci.yml)。
+執行安裝程式，或將可攜版 `.exe` 以管理員身分執行。PawnIO 為選用元件，只有 CPU Power 卡片需要；其他功能只要安裝 Framework EC 驅動即可運作。若要使用登出風扇交接或開機啟動，請使用安裝程式或把 exe 放在 Program Files；放在 Downloads／Desktop 的可攜版無法註冊這兩種排程工作。建置方式見 [release workflow](.github/workflows/ci.yml)。
 
 ## 螢幕截圖
 
@@ -302,7 +302,7 @@ selected_sensors = []
 備註：
 
 - **啟用需要提權行程。** 工作以 `RunLevel=HighestAvailable` 註冊；失敗時程式會顯示可讀訊息，而不是讓 `schtasks` 輸出本地化的存取拒絕文字。
-- **允許使用可攜版路徑。** `HighestAvailable` 會在登入時以提權執行映像；放在使用者可寫資料夾的副本可能被替換以取得提權，請避免把可攜版放在 Downloads／Desktop／Temp 等常見位置。
+- **只有安裝在 Program Files 的版本可以啟用。** 可攜版在 Program Files 以外時 toggle 會停用。`HighestAvailable` 會在登入時以提權執行映像；放在使用者可寫資料夾的副本可能被替換以取得提權，因此可攜版必須手動啟動。
 - `schtasks` 輸出以 OEM code page 解碼，非英文訊息仍可讀。
 - 建立工作後程式會查詢回來，只有工作真的可查詢時才回報成功。
 - 工作文件以 UTF-16LE 寫到僅管理員可寫的 `%ProgramData%\FrameworkCrate\tasks`，檔名為不可預測雜湊，之後刪除。Debug／未提權測試使用 `%TEMP%`。行程若在寫入中被終止，刪除不會執行，殘留文件會在下次啟動時清理。
@@ -330,6 +330,21 @@ selected_sensors = []
 | `FRAMEWORK_CONTROL_CONFIG_DIR` | 在 debug／測試版覆寫設定目錄。必須是絕對路徑，不能含 `..` 或 `\\?\`／`\\.\` 前綴。Release 版忽略 |
 | `FRAMEWORK_ALLOW_UNSIGNED_PAWNIO=1` | Authenticode 失敗時仍載入 PawnIO DLL，供自簽測試 DLL 使用。僅 debug 版；release 一律 fail closed |
 | `FRAMEWORK_CONTROL_ALLOW_UNPROTECTED_HANDOVER=1` | 允許從 Program Files 以外的位置註冊 SYSTEM 登出交接工作。僅 debug 版；release 版忽略。僅供開發：任何能寫入該 exe 的使用者都可能以 SYSTEM 執行程式碼 |
+
+## Headless 指令
+
+| 指令 | 作用 |
+|------|------|
+| `framework-crate.exe --version` | 印出版本後結束，不需要提權 |
+| `framework-crate.exe --uninstall-cleanup` | 還原韌體風扇控制、EC 充電上限與持久化的 BIOS CPU power 限制。**不會**刪除排程工作，也不會刪除 `%APPDATA%\framework-crate` 設定 |
+| `framework-crate.exe --remove-tasks` | 刪除 `FrameworkCrate` 與 `FrameworkCrateHandover`。可重複執行；刪除 SYSTEM 工作需要提權 |
+
+安裝程式會依序執行 `--uninstall-cleanup` 與 `--remove-tasks`。可攜版沒有 uninstaller，刪除 exe 前請在提權的 PowerShell 執行：
+
+```powershell
+& ".\framework-crate.exe" --uninstall-cleanup
+& ".\framework-crate.exe" --remove-tasks
+```
 
 </details>
 

@@ -233,8 +233,9 @@ jobs:
           ; Restore hardware defaults before the app files are removed. The
           ; uninstaller is elevated, and AppMutex keeps the app closed here.
           Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreHardwareDefaults"
-          Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FrameworkCrateHandover"" /F"; Flags: runhidden; RunOnceId: "DelHandoverTask"
-          Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FrameworkCrate"" /F"; Flags: runhidden; RunOnceId: "DelStartupTask"
+          Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FrameworkCrateHandover"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelHandoverTask"
+          Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FrameworkCrate"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelStartupTask"
+          Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-tasks"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAppTasks"
 
           [UninstallDelete]
           ; Machine-wide artifacts only; the per-user config under %APPDATA%

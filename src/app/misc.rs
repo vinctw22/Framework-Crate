@@ -143,6 +143,14 @@ impl App {
             }
             Message::StartupLaunchToggled(enabled) => {
                 self.startup_launch_error = None;
+                if !self.startup_launch_supported && *enabled {
+                    self.startup_launch_error = Some(
+                        "Launch at startup is only available for the protected installed copy under Program Files."
+                            .to_string(),
+                    );
+                    self.mark_dirty();
+                    return Some(Task::none());
+                }
                 self.startup_launch_touched = true;
                 self.mark_dirty();
                 let enabled = *enabled;

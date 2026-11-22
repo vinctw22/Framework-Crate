@@ -63,9 +63,19 @@ impl App {
     /// changes can never apply an older snapshot after a newer one.
     #[cfg(not(test))]
     pub(crate) fn sync_handover_task_async(&self) {
+        // Coalesce a slider drag into one `schtasks /Create /F`. Only the
+        // newest generation keeps running after the debounce.
+        static HANDOVER_SYNC_GENERATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        const HANDOVER_SYNC_DEBOUNCE_MS: u64 = 250;
+        let generation = HANDOVER_SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let mode = self.state.fan.mode.clone();
         let config = self.state.lifecycle.config.clone();
         std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(HANDOVER_SYNC_DEBOUNCE_MS));
+            if HANDOVER_SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
             if let Err(e) = crate::system_info::sync_handover_task(&mode, &config) {
                 warn!("handover task sync failed: {e}");
             }
@@ -251,6 +261,8 @@ impl App {
                     }
                 });
                 self.save_config();
+                #[cfg(not(test))]
+                self.sync_handover_task_async();
                 Some(Task::none())
             }
             Message::ChargeLimitChanged(value) => {
@@ -266,6 +278,8 @@ impl App {
                 });
                 self.mark_dirty();
                 self.save_config();
+                #[cfg(not(test))]
+                self.sync_handover_task_async();
                 Some(Task::none())
             }
             Message::SensorToggled(idx, enabled) => {

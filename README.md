@@ -15,7 +15,7 @@ Inspired by [ozturkkl/framework-control](https://github.com/ozturkkl/framework-c
 
 Each [GitHub Release](https://github.com/vinctw22/Framework-Crate/releases) includes the installer `FrameworkCrate-Setup-<version>.exe` and a portable `framework-crate.exe`. The installer is recommended: it installs for all users to `C:\Program Files\Framework Crate`; you can uninstall it from Windows Settings. The release notes list what changed in that version.
 
-Run the installer, or start the portable `.exe` as administrator. PawnIO is optional and only needed for the CPU Power card; everything else works with the Framework EC driver alone. To use the sign-out fan handover, use the installer or keep the exe under Program Files: a portable copy in Downloads/Desktop cannot register the SYSTEM task. Build details are in [the release workflow](.github/workflows/ci.yml).
+Run the installer, or start the portable `.exe` as administrator. PawnIO is optional and only needed for the CPU Power card; everything else works with the Framework EC driver alone. To use the sign-out fan handover or launch at startup, use the installer or keep the exe under Program Files: a portable copy in Downloads/Desktop cannot register either scheduled task. Build details are in [the release workflow](.github/workflows/ci.yml).
 
 ## Screenshot
 
@@ -305,7 +305,7 @@ Toggling **launch at startup** on the About page registers a Windows scheduled t
 Notes:
 
 - **Enabling it requires an elevated process.** The task is registered with `RunLevel=HighestAvailable`, so the app reports a readable message instead of letting `schtasks` emit its localized access-denied text.
-- **Portable paths are allowed.** `HighestAvailable` runs the image elevated at logon, so a copy in a user-writable folder could be replaced to gain elevation; keep portable copies out of common user-writable locations such as Downloads/Desktop/Temp.
+- **Only installed copies under Program Files can enable it.** The toggle is disabled for portable copies outside Program Files. `HighestAvailable` runs the image elevated at logon, and a copy in a user-writable folder could be replaced to gain elevation; portable builds must be started manually.
 - `schtasks` output is decoded using the OEM code page so non-English messages stay readable.
 - After creating the task the app queries it back, so success is only reported once the task is actually queryable.
 - The task document is written as UTF-16LE to the admin-only `%ProgramData%\FrameworkCrate\tasks` directory under an unpredictable hashed name, then removed. Debug/unelevated test runs use `%TEMP%`. A process killed mid-write never reaches the removal, so stale documents are cleaned up on the next run.
@@ -333,6 +333,21 @@ The file rotates once it grows past a size threshold, keeping `app.log.1` throug
 | `FRAMEWORK_CONTROL_CONFIG_DIR` | Overrides the config directory in debug/test builds. Must be absolute, with no `..` and no `\\?\` / `\\.\` prefix. Release builds ignore it |
 | `FRAMEWORK_ALLOW_UNSIGNED_PAWNIO=1` | Loads the PawnIO DLL despite an Authenticode failure. For self-signed test DLLs. Debug builds only; release builds always fail closed |
 | `FRAMEWORK_CONTROL_ALLOW_UNPROTECTED_HANDOVER=1` | Registers the SYSTEM sign-out handover task from outside Program Files. Debug builds only; release builds ignore it. Development only: any user who can write the exe could then run code as SYSTEM |
+
+## Headless commands
+
+| Command | Effect |
+|---------|--------|
+| `framework-crate.exe --version` | Prints the package version and exits without elevation |
+| `framework-crate.exe --uninstall-cleanup` | Restores firmware fan control, the EC charge limit, and the persisted BIOS CPU-power limits. Does **not** delete the scheduled tasks or the `%APPDATA%\framework-crate` config |
+| `framework-crate.exe --remove-tasks` | Deletes `FrameworkCrate` and `FrameworkCrateHandover`. Idempotent; requires an elevated prompt for the SYSTEM task |
+
+The installer runs `--uninstall-cleanup` and then `--remove-tasks`. A portable copy has no uninstaller, so run both from an elevated prompt before deleting the exe:
+
+```powershell
+& ".\framework-crate.exe" --uninstall-cleanup
+& ".\framework-crate.exe" --remove-tasks
+```
 
 </details>
 

@@ -3,13 +3,14 @@
 //! Split from `system_info.rs` (P3); the parent re-exports this module so
 //! `crate::system_info::*` paths keep working.
 
+use super::location::{ExeLocation, validate_program_files_exe};
 use super::to_wide;
 use std::os::windows::process::CommandExt;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 
-const STARTUP_TASK_NAME: &str = "FrameworkCrate";
+pub(super) const STARTUP_TASK_NAME: &str = "FrameworkCrate";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// Process-wide single-instance guard backed by Windows named mutex.
@@ -66,6 +67,33 @@ pub fn startup_launch_enabled() -> bool {
     schtasks_output(&["/Query", "/TN", STARTUP_TASK_NAME])
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Whether this copy may register a logon task at all.
+///
+/// Portable copies outside Program Files are deliberately excluded: the task
+/// runs with `HighestAvailable`, and a standard user who can replace the exe
+/// must not be able to turn that into an elevated logon launch.
+pub fn startup_launch_supported() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| startup_location_supported_for(&exe))
+}
+
+fn startup_location_supported_for(exe: &std::path::Path) -> bool {
+    matches!(validate_program_files_exe(exe), Ok(ExeLocation::Allowed(_)))
+}
+
+/// Resolves the executable that the task will run, rejecting portable copies.
+fn require_startup_location_for(exe: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    match validate_program_files_exe(exe)? {
+        ExeLocation::Allowed(path) => Ok(path),
+        ExeLocation::Portable => Err(
+            "Launch at startup is only available for the installed copy under Program Files. \
+             Move Framework Crate there or use the installer; portable copies cannot register a logon task."
+                .to_string(),
+        ),
+    }
 }
 
 /// Runs schtasks with a 5s timeout so a hung Task Scheduler service cannot
@@ -1045,13 +1073,20 @@ pub(crate) fn build_startup_task(exe: &str, user_id: &str) -> Result<String, Str
 }
 
 /// Registers or removes Windows startup scheduled task (requires elevation for HIGHEST).
+///
+/// Only installed copies under Program Files may enable it. The task command
+/// is the canonical path returned by the shared location gate, never the
+/// alias/junction path used to launch the process.
 pub fn set_startup_launch(enabled: bool) -> Result<(), String> {
     let output = if enabled {
         cleanup_stale_task_xml();
-        let exe = std::env::current_exe().map_err(|e| format!("cannot resolve exe path: {e}"))?;
+        let current =
+            std::env::current_exe().map_err(|e| format!("cannot resolve exe path: {e}"))?;
+        let exe = require_startup_location_for(&current)?;
         let exe_str = exe.to_str().ok_or("exe path is not valid UTF-8")?;
+        let exe_str = super::handover_task::plain_path_for_task(exe_str);
         // Bounded by schtasks_output timeout so a hung Task Scheduler cannot freeze the UI.
-        let xml = build_startup_task(exe_str, &current_user_id()?)?;
+        let xml = build_startup_task(&exe_str, &current_user_id()?)?;
         let xml_path = write_task_xml(&xml)?;
         let created =
             schtasks_output(&["/Create", "/TN", STARTUP_TASK_NAME, "/XML", &xml_path, "/F"]);
@@ -1282,11 +1317,39 @@ mod tests {
     }
 
     #[test]
+    fn startup_launch_rejects_portable_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("framework-crate.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        assert!(!super::startup_location_supported_for(&exe));
+        let err = super::require_startup_location_for(&exe).unwrap_err();
+        assert!(err.contains("Program Files"), "{err}");
+    }
+
+    #[test]
+    fn set_startup_launch_rejects_test_exe_outside_program_files() {
+        // The test binary lives under target\debug, so the gate must refuse it
+        // before schtasks is ever invoked. If someone runs tests from Program
+        // Files, skip rather than registering a real task.
+        if super::startup_launch_supported() {
+            return;
+        }
+        let err = super::set_startup_launch(true).unwrap_err();
+        assert!(err.contains("Program Files"), "{err}");
+    }
+
+    #[test]
     #[ignore = "creates and deletes a real scheduled task; run elevated on a disposable machine"]
     fn startup_launch_scheduled_task_round_trip() {
         // Round-trip: enable creates the ONLOGON task, disable deletes it.
-        // Registering a /RL HIGHEST task requires elevation, so skip
-        // silently when running unelevated (debug tests / CI).
+        // Registration is only allowed for the installed copy under Program
+        // Files; the test binary is normally outside it, so assert the gate
+        // instead of registering a task from target\debug.
+        if !super::startup_launch_supported() {
+            let err = super::set_startup_launch(true).expect_err("portable must be rejected");
+            assert!(err.contains("Program Files"), "{err}");
+            return;
+        }
         match super::set_startup_launch(true) {
             Ok(()) => {
                 assert!(

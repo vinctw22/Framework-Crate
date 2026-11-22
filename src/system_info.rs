@@ -11,8 +11,10 @@
 //! `decode_console_bytes`/`build_startup_task` were already `pub(crate)`.)
 
 mod handover_task;
+mod location;
 mod startup_task;
 mod system;
+mod tasks;
 mod window;
 
 /// UTF-16 NUL-terminated encoding shared by the registry, window, and
@@ -35,11 +37,13 @@ pub(crate) fn to_wide_path(path: &std::path::Path) -> Vec<u16> {
 pub use handover_task::sync_handover_task;
 pub(crate) use startup_task::ensure_handover_log_dir;
 pub(crate) use startup_task::is_elevated;
+pub use startup_task::startup_launch_supported;
 pub use startup_task::{SingleInstanceGuard, set_startup_launch, startup_launch_enabled};
 pub use system::{
     cpu_name, display_refresh_rate, display_resolution, is_amd_cpu, is_intel_cpu, os_version,
     total_memory_gb, work_area_size,
 };
+pub(crate) use tasks::remove_tasks;
 pub use window::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, find_main_window_by_pid,
     hide_window_to_tray, is_iconic, is_window, load_icon_from_bytes, request_show_running_instance,
