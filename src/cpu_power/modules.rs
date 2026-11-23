@@ -662,6 +662,11 @@ fn extract_staged_zip_inner(
     }
     validate_staging(&extract)?;
 
+    // 4a. PawnIO verifies each module signature when loaded. Do that before
+    // replacing the old set, so a bad/unsigned upstream release cannot brick
+    // an otherwise working installation.
+    verify_staged_modules(&extract)?;
+
     // 4. Require the expected bins as regular files. PawnIO verifies each
     // module signature when the blob is loaded.
     for name in REQUIRED_MODULES {
@@ -676,6 +681,24 @@ fn extract_staged_zip_inner(
     // 5. Promote with backups so a failed replace never destroys the old set.
     promote_modules(&extract, dir)?;
     invalidate_blob_cache();
+    Ok(())
+}
+
+/// Loads each staged module through PawnIO before promotion. PawnIO performs
+/// the signature check; an error leaves the existing modules untouched.
+fn verify_staged_modules(dir: &std::path::Path) -> Result<(), String> {
+    if !super::ffi::is_pawnio_installed() {
+        tracing::warn!(
+            "PawnIO is not installed; skipping module signature precheck before promotion"
+        );
+        return Ok(());
+    }
+    for name in REQUIRED_MODULES {
+        let blob =
+            std::fs::read(dir.join(name)).map_err(|e| format!("cannot read staged {name}: {e}"))?;
+        super::ffi::open_handle(&blob)
+            .map_err(|e| format!("{name} failed signature verification: {e}"))?;
+    }
     Ok(())
 }
 

@@ -514,8 +514,9 @@ pub(crate) fn create_protected_directory(
     path: &std::path::Path,
     users_read: bool,
 ) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::GENERIC_ALL;
-    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
     use windows_sys::Win32::Security::{
         ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
         DACL_SECURITY_INFORMATION, InitializeAcl, InitializeSecurityDescriptor, NO_INHERITANCE,
@@ -528,7 +529,6 @@ pub(crate) fn create_protected_directory(
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
     };
-    use windows_sys::core::PCWSTR;
 
     enable_restore_privilege()?;
     let mut admin_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
@@ -627,7 +627,9 @@ pub(crate) fn create_protected_directory(
     let wide: Vec<u16> = super::to_wide_path(path);
     let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
     if created != 0 {
-        if !task_file_owner_is_administrators(path)? {
+        let file = open_protected_dir_handle(path)?;
+        if !task_file_owner_is_administrators_handle(&file)? {
+            drop(file);
             let _ = std::fs::remove_dir(path);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -638,18 +640,13 @@ pub(crate) fn create_protected_directory(
     }
     let err = std::io::Error::last_os_error();
     if err.raw_os_error() == Some(183) {
-        if crate::config::dir_has_reparse_point(path) || !path.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "protected directory is a reparse point or not a directory: {}",
-                    path.display()
-                ),
-            ));
-        }
+        // Open once and apply owner/DACL through that handle. Checking the
+        // path and then calling SetNamedSecurityInfoW by path left a window
+        // where a user-owned directory could be swapped for a junction.
+        let file = open_protected_dir_handle(path)?;
         let rc = unsafe {
-            SetNamedSecurityInfoW(
-                wide.as_ptr() as PCWSTR,
+            SetSecurityInfo(
+                file.as_raw_handle(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION
                     | DACL_SECURITY_INFORMATION
@@ -663,7 +660,7 @@ pub(crate) fn create_protected_directory(
         if rc != 0 {
             return Err(std::io::Error::from_raw_os_error(rc as i32));
         }
-        if !task_file_owner_is_administrators(path)? {
+        if !task_file_owner_is_administrators_handle(&file)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "protected directory owner is not Administrators",
@@ -672,6 +669,103 @@ pub(crate) fn create_protected_directory(
         return Ok(());
     }
     Err(err)
+}
+
+/// Opens a directory without following a junction/symlink and verifies that
+/// the opened object really is a plain directory.
+fn open_protected_dir_handle(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+        WRITE_DAC, WRITE_OWNER,
+    };
+
+    let wide: Vec<u16> = super::to_wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "protected directory is a reparse point or not a directory: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+fn task_file_owner_is_administrators_handle(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE,
+        WinBuiltinAdministratorsSid,
+    };
+
+    let mut expected = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut expected_len = expected.len() as u32;
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            expected.as_mut_ptr() as PSID,
+            &mut expected_len,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: PSID = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || owner.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        return Err(if rc != 0 {
+            std::io::Error::from_raw_os_error(rc as i32)
+        } else {
+            std::io::Error::other("protected directory owner SID missing")
+        });
+    }
+    let matches = unsafe { EqualSid(owner, expected.as_ptr() as PSID) } != 0;
+    unsafe { LocalFree(sd) };
+    Ok(matches)
 }
 
 /// Prefix of the temporary task document written for `schtasks /Create /XML`.
