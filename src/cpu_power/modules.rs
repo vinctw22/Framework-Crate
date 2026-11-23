@@ -693,7 +693,15 @@ fn verify_staged_modules(dir: &std::path::Path) -> Result<(), String> {
         );
         return Ok(());
     }
-    for name in REQUIRED_MODULES {
+    // PawnIO loads a module for the current platform. Loading an Intel module
+    // on AMD (or RyzenSMU on Intel) can fail with `pawnio_load failed` even
+    // though the file is correctly signed, so verify only the vendor's set.
+    let names: &[&str] = if crate::system_info::is_amd_cpu() {
+        &REQUIRED_MODULES[2..]
+    } else {
+        &REQUIRED_MODULES[..2]
+    };
+    for name in names {
         let blob =
             std::fs::read(dir.join(name)).map_err(|e| format!("cannot read staged {name}: {e}"))?;
         super::ffi::open_handle(&blob)
@@ -1097,6 +1105,16 @@ mod tests {
                 format!("old-{name}")
             );
         }
+    }
+
+    #[test]
+    #[ignore = "downloads PawnIO Modules from GitHub; run elevated with network"]
+    fn downloads_and_promotes_modules_end_to_end() {
+        download_and_extract_modules().expect("download modules");
+        assert!(
+            modules_downloaded(),
+            "modules should be present after download"
+        );
     }
 
     #[test]
