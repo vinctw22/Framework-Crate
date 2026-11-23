@@ -13,7 +13,7 @@ Inspired by [ozturkkl/framework-control](https://github.com/ozturkkl/framework-c
 
 ## Downloads
 
-Each [GitHub Release](https://github.com/vinctw22/Framework-Crate/releases) includes the installer `FrameworkCrate-Setup-<version>.exe` and a portable `framework-crate.exe`. The installer is recommended: it installs for all users to `C:\Program Files\Framework Crate`; you can uninstall it from Windows Settings. The release notes list what changed in that version.
+Each [GitHub Release](https://github.com/vinctw22/Framework-Crate/releases) includes the installer `FrameworkCrate-Setup-<version>.exe` and a portable `framework-crate.exe`. The installer is recommended: it installs for all users to `C:\Program Files\Framework Crate`; custom install directories are rejected, and you can uninstall it from Windows Settings. The release notes list what changed in that version.
 
 Run the installer, or start the portable `.exe` as administrator. PawnIO is optional and only needed for the CPU Power card; everything else works with the Framework EC driver alone. To use the sign-out fan handover or launch at startup, use the installer or keep the exe under Program Files: a portable copy in Downloads/Desktop cannot register either scheduled task. Build details are in [the release workflow](.github/workflows/ci.yml).
 

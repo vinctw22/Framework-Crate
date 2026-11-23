@@ -306,66 +306,258 @@ pub fn read_amd_power() -> Result<AmdPowerInfo, String> {
     read_info_from_handle(&handle, code_name, smu_version)
 }
 
+#[derive(Debug, Clone)]
+pub enum AmdApplyError {
+    Cancelled,
+    SourceChanged,
+    Failed {
+        message: String,
+        actual: Option<AmdPowerInfo>,
+    },
+}
+
+impl std::fmt::Display for AmdApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "AMD apply cancelled"),
+            Self::SourceChanged => write!(f, "power source changed"),
+            Self::Failed { message, .. } => f.write_str(message),
+        }
+    }
+}
+
 /// Applies STAPM/PPT Fast/PPT Slow/Tctl and returns the PM-table readback.
 pub fn apply_amd_limits(request: LimitRequest) -> Result<AmdPowerInfo, String> {
-    commands::validate_request(&request)?;
+    apply_amd_limits_with(request, || false).map_err(|e| e.to_string())
+}
+
+/// Applies limits with a cancellation check between mailbox writes.
+///
+/// `cancelled` is evaluated inside the SMU lock, so a Stop or newer Apply
+/// invalidates the old writer before it can send another command.
+pub(crate) fn apply_amd_limits_with<F>(
+    request: LimitRequest,
+    cancelled: F,
+) -> Result<AmdPowerInfo, AmdApplyError>
+where
+    F: Fn() -> bool,
+{
+    commands::validate_request(&request).map_err(|message| AmdApplyError::Failed {
+        message,
+        actual: None,
+    })?;
     let _guard = SMU_ACCESS_LOCK.lock();
-    let _pci = acquire_access_pci().map_err(|e| format!("PCI access busy: {e}"))?;
-    let handle = open_module_handle()?;
-    let code_name = read_code_name(&handle)?;
+    if cancelled() {
+        return Err(AmdApplyError::Cancelled);
+    }
+    let _pci = acquire_access_pci().map_err(|message| AmdApplyError::Failed {
+        message,
+        actual: None,
+    })?;
+    let handle = open_module_handle().map_err(|message| AmdApplyError::Failed {
+        message,
+        actual: None,
+    })?;
+    let code_name = read_code_name(&handle).map_err(|message| AmdApplyError::Failed {
+        message,
+        actual: None,
+    })?;
     let family = code_name.family();
-    let commands = commands::commands_for(family)
-        .ok_or_else(|| format!("AMD writes are not supported for {}", code_name.name()))?;
-    let smu_version = read_smu_version(&handle)?;
+    let commands = commands::commands_for(family).ok_or_else(|| AmdApplyError::Failed {
+        message: format!("AMD writes are not supported for {}", code_name.name()),
+        actual: None,
+    })?;
+    let smu_version = read_smu_version(&handle).map_err(|message| AmdApplyError::Failed {
+        message,
+        actual: None,
+    })?;
 
     // Read first and only write fields that actually differ; a no-op Apply
     // must not disturb the SMU mailbox.
-    let before = read_info_from_handle(&handle, code_name, smu_version)?;
-    let needs = |actual: f32, requested: f64| (f64::from(actual) - requested).abs() > 0.5;
-    let mut changed = false;
-    if needs(before.stapm_w, request.stapm_w) {
-        let mw = (request.stapm_w * 1000.0).round() as u32;
-        send_commands(&handle, family, commands.stapm, mw, "STAPM")?;
-        changed = true;
-    }
-    if needs(before.fast_w, request.fast_w) {
-        let mw = (request.fast_w * 1000.0).round() as u32;
-        send_commands(&handle, family, commands.fast, mw, "PPT Fast")?;
-        changed = true;
-    }
-    if needs(before.slow_w, request.slow_w) {
-        let mw = (request.slow_w * 1000.0).round() as u32;
-        send_commands(&handle, family, commands.slow, mw, "PPT Slow")?;
-        changed = true;
-    }
-    if (f64::from(before.tctl_c) - request.tctl_c).abs() > 0.5 {
-        send_commands(
-            &handle,
-            family,
-            commands.tctl,
-            request.tctl_c.round() as u32,
-            "Tctl",
-        )?;
-        changed = true;
-    }
-    if !changed {
+    let before = read_info_from_handle(&handle, code_name, smu_version).map_err(|message| {
+        AmdApplyError::Failed {
+            message,
+            actual: None,
+        }
+    })?;
+    let plan = plan_apply(&before, &request);
+    if plan.is_empty() {
         tracing::debug!("AMD limits already match; no SMU writes sent");
         return Ok(before);
     }
 
-    let mut info = read_info_from_handle(&handle, code_name, smu_version)?;
+    let mut applied: Vec<AmdField> = Vec::new();
+    for (field, value) in plan {
+        if cancelled() {
+            rollback(&handle, family, &before, &applied);
+            return Err(AmdApplyError::Cancelled);
+        }
+        // Record before sending: a partially applied field must be restored.
+        applied.push(field);
+        if let Err(message) = send_field(&handle, &commands, family, field, value) {
+            let rollback_errors = rollback_result(&handle, family, &before, &applied);
+            let actual = read_info_from_handle(&handle, code_name, smu_version).ok();
+            return Err(AmdApplyError::Failed {
+                message: with_rollback_errors(message, rollback_errors),
+                actual,
+            });
+        }
+    }
+
+    let mut info = match read_info_from_handle(&handle, code_name, smu_version) {
+        Ok(info) => info,
+        Err(message) => {
+            let rollback_errors = rollback_result(&handle, family, &before, &applied);
+            return Err(AmdApplyError::Failed {
+                message: with_rollback_errors(message, rollback_errors),
+                actual: None,
+            });
+        }
+    };
     if let Some(mismatch) = readback_mismatch(&info, &request) {
         // A single stale PM-table update right after a mailbox write is
         // possible; re-read once before treating the apply as failed.
         tracing::warn!("AMD readback mismatch, retrying once: {mismatch}");
         std::thread::sleep(Duration::from_millis(250));
-        info = read_info_from_handle(&handle, code_name, smu_version)?;
+        info = match read_info_from_handle(&handle, code_name, smu_version) {
+            Ok(info) => info,
+            Err(message) => {
+                let rollback_errors = rollback_result(&handle, family, &before, &applied);
+                return Err(AmdApplyError::Failed {
+                    message: with_rollback_errors(message, rollback_errors),
+                    actual: None,
+                });
+            }
+        };
         if let Some(mismatch) = readback_mismatch(&info, &request) {
             tracing::warn!("AMD readback still differs after retry: {mismatch}");
-            return Err(mismatch);
+            let rollback_errors = rollback_result(&handle, family, &before, &applied);
+            let actual = read_info_from_handle(&handle, code_name, smu_version).ok();
+            return Err(AmdApplyError::Failed {
+                message: with_rollback_errors(mismatch, rollback_errors),
+                actual,
+            });
         }
     }
     Ok(info)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AmdField {
+    Stapm,
+    Fast,
+    Slow,
+    Tctl,
+}
+
+fn milliwatts(watts: f64) -> u32 {
+    (watts * 1000.0).round() as u32
+}
+
+fn differs(actual: f32, requested: f64) -> bool {
+    (f64::from(actual) - requested).abs() > 0.5
+}
+
+/// Builds a write order that preserves STAPM <= Slow <= Fast at every step.
+fn plan_apply(before: &AmdPowerInfo, req: &LimitRequest) -> Vec<(AmdField, u32)> {
+    let mut plan = Vec::new();
+    let mut written = [false; 3];
+
+    // Raise ceilings first so a simultaneous floor increase never crosses.
+    if req.fast_w > f64::from(before.fast_w) + 0.5 {
+        plan.push((AmdField::Fast, milliwatts(req.fast_w)));
+        written[0] = true;
+    }
+    if req.slow_w > f64::from(before.slow_w) + 0.5 {
+        plan.push((AmdField::Slow, milliwatts(req.slow_w)));
+        written[1] = true;
+    }
+    // Lower the floor before touching the ceilings.
+    if req.stapm_w < f64::from(before.stapm_w) - 0.5 {
+        plan.push((AmdField::Stapm, milliwatts(req.stapm_w)));
+        written[2] = true;
+    }
+
+    // Converge to the final values. Slow first, then Fast, then STAPM keeps
+    // the ordering valid when both a ceiling and a floor are lowered.
+    for (field, target, actual, index) in [
+        (AmdField::Slow, req.slow_w, before.slow_w, 1usize),
+        (AmdField::Fast, req.fast_w, before.fast_w, 0usize),
+        (AmdField::Stapm, req.stapm_w, before.stapm_w, 2usize),
+    ] {
+        if !written[index] && differs(actual, target) {
+            plan.push((field, milliwatts(target)));
+        }
+    }
+    if (f64::from(before.tctl_c) - req.tctl_c).abs() > 0.5 {
+        plan.push((AmdField::Tctl, req.tctl_c.round() as u32));
+    }
+    plan
+}
+
+fn send_field(
+    handle: &PawnioHandle,
+    commands: &commands::FamilyCommands,
+    family: AmdCpuFamily,
+    field: AmdField,
+    value: u32,
+) -> Result<(), String> {
+    match field {
+        AmdField::Stapm => send_commands(handle, family, commands.stapm, value, "STAPM"),
+        AmdField::Fast => send_commands(handle, family, commands.fast, value, "PPT Fast"),
+        AmdField::Slow => send_commands(handle, family, commands.slow, value, "PPT Slow"),
+        AmdField::Tctl => send_commands(handle, family, commands.tctl, value, "Tctl"),
+    }
+}
+
+fn field_value(info: &AmdPowerInfo, field: AmdField) -> u32 {
+    match field {
+        AmdField::Stapm => milliwatts(f64::from(info.stapm_w)),
+        AmdField::Fast => milliwatts(f64::from(info.fast_w)),
+        AmdField::Slow => milliwatts(f64::from(info.slow_w)),
+        AmdField::Tctl => info.tctl_c.round() as u32,
+    }
+}
+
+fn rollback(
+    handle: &PawnioHandle,
+    family: AmdCpuFamily,
+    before: &AmdPowerInfo,
+    applied: &[AmdField],
+) {
+    let _ = rollback_result(handle, family, before, applied);
+}
+
+fn rollback_result(
+    handle: &PawnioHandle,
+    family: AmdCpuFamily,
+    before: &AmdPowerInfo,
+    applied: &[AmdField],
+) -> Vec<String> {
+    let Some(commands) = commands::commands_for(family) else {
+        return vec!["cannot resolve AMD command table for rollback".to_string()];
+    };
+    let mut errors = Vec::new();
+    for field in applied.iter().rev() {
+        if let Err(e) = send_field(
+            handle,
+            &commands,
+            family,
+            *field,
+            field_value(before, *field),
+        ) {
+            errors.push(format!("{field:?}: {e}"));
+        }
+    }
+    errors
+}
+
+fn with_rollback_errors(message: String, errors: Vec<String>) -> String {
+    if errors.is_empty() {
+        message
+    } else {
+        format!("{message}; rollback incomplete: {}", errors.join(", "))
+    }
 }
 
 /// Describes every control whose readback differs from the request by more
@@ -414,6 +606,50 @@ mod tests {
         assert_eq!(tctl_index(0x0054_0000), 10);
         assert_eq!(tctl_index(0x0062_0000), 10);
         assert_eq!(tctl_index(0x0099_0000), 16);
+    }
+
+    #[test]
+    fn plan_raises_ceilings_before_the_floor() {
+        let before = AmdPowerInfo {
+            stapm_w: 25.0,
+            fast_w: 45.0,
+            slow_w: 35.0,
+            tctl_c: 90.0,
+            ..Default::default()
+        };
+        let request = LimitRequest {
+            stapm_w: 40.0,
+            fast_w: 50.0,
+            slow_w: 45.0,
+            tctl_c: 90.0,
+        };
+        let plan = plan_apply(&before, &request);
+        assert_eq!(
+            plan.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            vec![AmdField::Fast, AmdField::Slow, AmdField::Stapm]
+        );
+    }
+
+    #[test]
+    fn plan_lowers_the_floor_before_the_ceilings() {
+        let before = AmdPowerInfo {
+            stapm_w: 40.0,
+            fast_w: 50.0,
+            slow_w: 45.0,
+            tctl_c: 90.0,
+            ..Default::default()
+        };
+        let request = LimitRequest {
+            stapm_w: 25.0,
+            fast_w: 45.0,
+            slow_w: 35.0,
+            tctl_c: 90.0,
+        };
+        let plan = plan_apply(&before, &request);
+        assert_eq!(
+            plan.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            vec![AmdField::Stapm, AmdField::Slow, AmdField::Fast]
+        );
     }
 
     #[test]

@@ -247,6 +247,7 @@ impl App {
         // flag is cleared by CpuPowerResetDone on success; failures schedule
         // a retry instead of hammering the hardware every tick.
         if self.cpu_power_supported()
+            && !self.pl_profile_busy
             && self
                 .state
                 .lifecycle

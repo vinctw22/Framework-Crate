@@ -8,7 +8,8 @@ mod smu;
 
 pub use code_name::{AmdCodeName, AmdCpuFamily};
 pub use commands::LimitRequest;
-pub use smu::{apply_amd_limits, read_amd_power};
+pub(crate) use smu::apply_amd_limits_with;
+pub use smu::{AmdApplyError, apply_amd_limits, read_amd_power};
 
 /// Current AMD power limits read from the SMU PM table.
 #[derive(Debug, Clone, Default)]

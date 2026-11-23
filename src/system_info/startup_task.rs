@@ -469,7 +469,7 @@ pub(super) fn known_folder(csidl: i32) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-fn known_common_app_data() -> Option<std::path::PathBuf> {
+pub(crate) fn known_common_app_data() -> Option<std::path::PathBuf> {
     const CSIDL_COMMON_APPDATA: i32 = 0x0023;
     known_folder(CSIDL_COMMON_APPDATA)
 }
@@ -510,7 +510,10 @@ pub(crate) fn ensure_handover_log_dir(path: &std::path::Path) -> Result<(), Stri
     })
 }
 
-fn create_protected_directory(path: &std::path::Path, users_read: bool) -> std::io::Result<()> {
+pub(crate) fn create_protected_directory(
+    path: &std::path::Path,
+    users_read: bool,
+) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::GENERIC_ALL;
     use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows_sys::Win32::Security::{

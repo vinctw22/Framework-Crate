@@ -583,6 +583,7 @@ impl App {
         self.pl_fields_primed = false;
 
         self.amd_apply_busy = false;
+        self.amd_inflight = 0;
         self.amd_active_source = None;
         self.amd_last_reassert_ms = 0;
         self.amd_reset_disable_keep = false;

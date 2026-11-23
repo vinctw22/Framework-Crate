@@ -9,6 +9,8 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
+use super::staging::{StagingDir, lock_zip};
+
 const MODULES_DIR_NAME: &str = "modules";
 /// Marker file recording which upstream tag the local bins came from.
 const MODULES_VERSION_FILE: &str = ".version";
@@ -293,17 +295,6 @@ fn invalidate_modules_cache() {
     *AMD_MODULES_CACHE.write() = None;
 }
 
-/// Creates a fresh empty staging dir for archive extraction.
-fn fresh_staging_dir(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let staging = dir.join(format!(
-        "pawnio_stage_{}_{}.tmp",
-        std::process::id(),
-        PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::create_dir(&staging).map_err(|e| format!("failed to create staging dir: {}", e))?;
-    Ok(staging)
-}
-
 fn component_is_reserved(comp: &str) -> bool {
     let base = comp.split('.').next().unwrap_or(comp).to_ascii_uppercase();
     matches!(
@@ -543,14 +534,19 @@ fn run_extraction_with_cap(
     }
 }
 
-/// Validates archive members, extracts into a fresh staging dir, then
-/// promotes only the two expected verified bins into `dir`.
-fn extract_staged_zip(zip_tmp: &std::path::Path, dir: &std::path::Path) -> Result<(), String> {
-    let result = extract_staged_zip_inner(zip_tmp, dir);
+/// Validates archive members, extracts into a private staging dir, then
+/// promotes only the expected bins into `dir`.
+fn extract_staged_zip(
+    zip_tmp: &std::path::Path,
+    dir: &std::path::Path,
+    work: &StagingDir,
+) -> Result<(), String> {
+    let result = extract_staged_zip_inner(zip_tmp, dir, work);
     if result.is_err() {
-        // The inner path cleans up after extraction failures; pre-check
-        // failures still need to remove the downloaded archive.
+        // The private work guard removes the archive and extraction tree on
+        // drop; removing them here keeps the PowerShell fallback clean too.
         let _ = std::fs::remove_file(zip_tmp);
+        let _ = std::fs::remove_dir_all(work.extract_path());
     }
     result
 }
@@ -558,7 +554,12 @@ fn extract_staged_zip(zip_tmp: &std::path::Path, dir: &std::path::Path) -> Resul
 fn extract_staged_zip_inner(
     zip_tmp: &std::path::Path,
     dir: &std::path::Path,
+    work: &StagingDir,
 ) -> Result<(), String> {
+    // Hold a read-only handle for the whole pre-list + extraction window; a
+    // same-user process cannot swap the archive while tar is reading it.
+    let _zip_lock = lock_zip(zip_tmp)?;
+
     // 1. Pre-list members and reject traversal before extracting anything.
     let list_out = std::process::Command::new(crate::util::system32_exe("tar.exe"))
         .args(["-tf", &zip_tmp.display().to_string()])
@@ -605,85 +606,149 @@ fn extract_staged_zip_inner(
             total, MAX_STAGING_BYTES
         ));
     }
-    if !has_staging_space(free_space_bytes(dir)) {
+    if !has_staging_space(free_space_bytes(work.path())) {
         return Err(format!(
             "not enough free disk space for up to {} bytes of staging",
             MAX_STAGING_BYTES
         ));
     }
-    // 2. Extract into a fresh staging dir (never directly into modules dir).
-    let staging = fresh_staging_dir(dir)?;
-    let cleanup = |staging: &std::path::Path, zip: &std::path::Path| {
-        let _ = std::fs::remove_file(zip);
-        let _ = std::fs::remove_dir_all(staging);
-    };
+
+    // 2. Extract into a protected child of the private work directory.
+    work.verify_same()?;
+    let extract = work.extract_path();
+    crate::system_info::create_protected_directory(&extract, false)
+        .map_err(|e| format!("failed to create extraction directory: {e}"))?;
+
     let mut tar_command = std::process::Command::new(crate::util::system32_exe("tar.exe"));
     tar_command
         .args([
             "-xf",
             &zip_tmp.display().to_string(),
             "-C",
-            &staging.display().to_string(),
+            &extract.display().to_string(),
         ])
         .creation_flags(0x08000000);
-    match run_extraction_with_cap(&mut tar_command, &staging) {
+    match run_extraction_with_cap(&mut tar_command, &extract) {
         Ok(()) => {}
-        Err(ExtractionFailure::Rejected(e)) => {
-            cleanup(&staging, zip_tmp);
-            return Err(e);
-        }
+        Err(ExtractionFailure::Rejected(e)) => return Err(e),
         Err(ExtractionFailure::Failed) => {
             let ps = format!(
                 "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
                 ps_escape(&zip_tmp.display().to_string()),
-                ps_escape(&staging.display().to_string())
+                ps_escape(&extract.display().to_string())
             );
             let mut ps_command = std::process::Command::new(crate::util::powershell_exe());
             ps_command
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
                 .creation_flags(0x08000000);
-            match run_extraction_with_cap(&mut ps_command, &staging) {
+            match run_extraction_with_cap(&mut ps_command, &extract) {
                 Ok(()) => {}
-                Err(ExtractionFailure::Rejected(e)) => {
-                    cleanup(&staging, zip_tmp);
-                    return Err(e);
-                }
+                Err(ExtractionFailure::Rejected(e)) => return Err(e),
                 Err(ExtractionFailure::Failed) => {
-                    cleanup(&staging, zip_tmp);
                     return Err("extraction failed".to_string());
                 }
             }
         }
     }
-    // 3. Reject symlinks planted inside staging and cap extracted bytes.
-    if let Err(e) = validate_staging(&staging) {
-        cleanup(&staging, zip_tmp);
-        return Err(e);
+
+    // 3. The private handle blocks replacement, but re-check the root anyway:
+    // a junction here would make every later path check meaningless.
+    if std::fs::symlink_metadata(&extract)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+        || crate::config::dir_has_reparse_point(&extract)
+    {
+        return Err("extraction directory is a reparse point".to_string());
     }
+    validate_staging(&extract)?;
+
     // 4. Require the expected bins as regular files. PawnIO verifies each
     // module signature when the blob is loaded.
     for name in REQUIRED_MODULES {
-        let src = staging.join(name);
+        let src = extract.join(name);
         let meta =
             std::fs::symlink_metadata(&src).map_err(|_| format!("archive missing {}", name))?;
         if !meta.is_file() || meta.file_type().is_symlink() {
-            cleanup(&staging, zip_tmp);
             return Err(format!("archive missing {}", name));
         }
     }
-    // 5. Promote the bins into modules dir; old bins stay until replaced.
-    for name in REQUIRED_MODULES {
-        let src = staging.join(name);
-        let dst = dir.join(name);
-        let _ = std::fs::remove_file(&dst);
-        if let Err(e) = std::fs::rename(&src, &dst) {
-            cleanup(&staging, zip_tmp);
-            return Err(format!("failed to promote {}: {}", name, e));
-        }
-    }
-    cleanup(&staging, zip_tmp);
+
+    // 5. Promote with backups so a failed replace never destroys the old set.
+    promote_modules(&extract, dir)?;
     invalidate_blob_cache();
     Ok(())
+}
+
+/// Replaces the three module files as one recoverable batch.
+///
+/// Old files are renamed to `.bak-<nonce>` before any new file is installed.
+/// If any copy or rename fails, installed files are removed and the backups
+/// are restored. This avoids the previous partial-promote state where a
+/// failure on the second/third file left a mixed module set.
+fn promote_modules(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let mut backups: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for name in REQUIRED_MODULES {
+        let target = dst.join(name);
+        if target.exists() {
+            let backup = dst.join(format!("{name}.bak-{nonce}"));
+            if let Err(e) = std::fs::rename(&target, &backup) {
+                restore_backups(&backups);
+                return Err(format!("failed to back up {name}: {e}"));
+            }
+            backups.push((target, backup));
+        }
+    }
+
+    let mut installed: Vec<std::path::PathBuf> = Vec::new();
+    for name in REQUIRED_MODULES {
+        let source = src.join(name);
+        match std::fs::metadata(&source) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+            Ok(_) => {
+                rollback_promote(&installed, &backups);
+                return Err(format!("staged {name} is empty or not a file"));
+            }
+            Err(e) => {
+                rollback_promote(&installed, &backups);
+                return Err(format!("staged {name} is unavailable: {e}"));
+            }
+        }
+        let temporary = dst.join(format!("{name}.new-{nonce}"));
+        let result = std::fs::copy(&source, &temporary)
+            .and_then(|_| std::fs::rename(&temporary, dst.join(name)));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&temporary);
+            rollback_promote(&installed, &backups);
+            return Err(format!("failed to promote {name}: {e}"));
+        }
+        installed.push(dst.join(name));
+    }
+
+    for (_, backup) in backups {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
+}
+
+fn rollback_promote(
+    installed: &[std::path::PathBuf],
+    backups: &[(std::path::PathBuf, std::path::PathBuf)],
+) {
+    for path in installed.iter().rev() {
+        let _ = std::fs::remove_file(path);
+    }
+    restore_backups(backups);
+}
+
+fn restore_backups(backups: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    for (target, backup) in backups.iter().rev() {
+        let _ = std::fs::rename(backup, target);
+    }
 }
 
 /// Size sanity check before extraction: rejects truncated downloads below and
@@ -739,40 +804,26 @@ pub fn download_and_extract_modules() -> Result<(), String> {
     // Primary path uses curl so `--max-filesize` rejects an oversized response
     // before it is written. PowerShell remains the fallback for environments
     // where curl cannot reach the host (e.g. proxy configuration).
-    match try_curl_download(&url, &dir) {
+    let work = StagingDir::create()?;
+    match try_curl_download(&url, &dir, &work) {
         Ok(()) => {
             debug!("PawnIO modules extracted via curl to {}", dir.display());
             return Ok(());
         }
-        Err(e) => warn!("curl download failed ({}), trying PowerShell fallback", e),
+        Err(e) => {
+            warn!("curl download failed ({}), trying PowerShell fallback", e);
+            // The fallback re-creates archive.zip with create_new.
+            let _ = std::fs::remove_file(work.zip_path());
+        }
     }
 
-    let zip_path = dir.join("pawnio_modules_latest.zip");
-    // Primary ZIP is deterministic and vulnerable to pre-created symlink; also use unique tmp
-    if let Ok(meta) = std::fs::symlink_metadata(&zip_path)
-        && meta.file_type().is_symlink()
-    {
-        warn!("Refusing to use symlink at {}", zip_path.display());
-        return Err("zip path is symlink".to_string());
-    }
-    let zip_tmp = dir.join(format!(
-        "pawnio_modules_latest_{}_{}.zip.tmp",
-        std::process::id(),
-        PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    // ensure tmp is fresh
+    let zip_tmp = work.zip_path();
+    // Ensure tmp is fresh; the private work directory is empty.
     {
         let _guard =
             create_new_file(&zip_tmp).map_err(|e| format!("failed to create temp zip: {}", e))?;
     }
     debug!("Downloading modules from: {}", url);
-
-    // Remove stale ZIP if it exists and is too small.
-    if let Ok(meta) = std::fs::metadata(&zip_path)
-        && meta.len() < 1000
-    {
-        let _ = std::fs::remove_file(&zip_path);
-    }
 
     // Fallback download via inline -Command (no script file, no script-path
     // race). Invoke-WebRequest has no max-size option, so the 32M cap is
@@ -804,7 +855,6 @@ pub fn download_and_extract_modules() -> Result<(), String> {
     };
 
     // PowerShell only downloads; extraction always goes through staged validation.
-    let _ = std::fs::remove_file(&zip_path);
     if !output.status.success() {
         // The temp zip was created before the download; remove the empty or
         // partial file so it cannot accumulate.
@@ -820,7 +870,7 @@ pub fn download_and_extract_modules() -> Result<(), String> {
 
     // Size sanity check before extraction (too small or too large).
     check_zip_size(&zip_tmp)?;
-    if let Err(e) = extract_staged_zip(&zip_tmp, &dir) {
+    if let Err(e) = extract_staged_zip(&zip_tmp, &dir, &work) {
         warn!("Staged extraction failed: {}", e);
         return Err(format!("{} — {}", e, manual_download_hint()));
     }
@@ -832,15 +882,10 @@ pub fn download_and_extract_modules() -> Result<(), String> {
     Ok(())
 }
 
-fn try_curl_download(url: &str, dir: &std::path::Path) -> Result<(), String> {
-    // Download to a unique temp file created with create_new, then staged extraction.
-    // Do not delete old bins before download success — keep fallback if download fails
-    let zip_tmp = dir.join(format!(
-        "pawnio_modules_curl_{}_{}.zip.tmp",
-        std::process::id(),
-        PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    // Ensure tmp doesn't exist via create_new guard
+fn try_curl_download(url: &str, dir: &std::path::Path, work: &StagingDir) -> Result<(), String> {
+    // Download into the private work directory; the handle held by
+    // extract_staged_zip blocks replacement during pre-list/extract.
+    let zip_tmp = work.zip_path();
     {
         let _guard = create_new_file(&zip_tmp)
             .map_err(|e| format!("failed to create temp zip (possible race): {}", e))?;
@@ -877,7 +922,7 @@ fn try_curl_download(url: &str, dir: &std::path::Path) -> Result<(), String> {
     }
     // Size sanity check before extraction (too small or too large).
     check_zip_size(&zip_tmp)?;
-    let res = extract_staged_zip(&zip_tmp, dir);
+    let res = extract_staged_zip(&zip_tmp, dir, work);
     if res.is_ok()
         && let Some(tag) = tag_from_modules_url(url)
     {
@@ -984,6 +1029,52 @@ pub(super) fn load_ryzen_smu_blob() -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promote_replaces_all_modules_without_leftovers() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(src.path().join(name), format!("new-{name}")).unwrap();
+            std::fs::write(dst.path().join(name), format!("old-{name}")).unwrap();
+        }
+        promote_modules(src.path(), dst.path()).unwrap();
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                std::fs::read_to_string(dst.path().join(name)).unwrap(),
+                format!("new-{name}")
+            );
+        }
+        for entry in std::fs::read_dir(dst.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".bak-") && !name.contains(".new-"),
+                "leftover promote file: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn promote_restores_old_modules_on_failure() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(dst.path().join(name), format!("old-{name}")).unwrap();
+        }
+        // First module copies; the second is missing and forces rollback.
+        std::fs::write(
+            src.path().join(INTEL_MSR_FILE),
+            format!("new-{INTEL_MSR_FILE}"),
+        )
+        .unwrap();
+        assert!(promote_modules(src.path(), dst.path()).is_err());
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                std::fs::read_to_string(dst.path().join(name)).unwrap(),
+                format!("old-{name}")
+            );
+        }
+    }
 
     #[test]
     fn staging_space_requires_cap_plus_margin() {

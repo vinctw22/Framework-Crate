@@ -261,6 +261,7 @@ impl App {
                 // Invalidate an older Start/Stop/Reset task: this explicit
                 // Apply is the newest sync-affecting intent.
                 self.pl_reset_disable_keep = false;
+                self.clear_reset_pending();
                 let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
                 self.pl_profile_busy = true;
                 self.pl_profile_retry_failures = 0;
@@ -358,6 +359,7 @@ impl App {
                 self.amd_apply_busy = true;
                 let request = profile.to_request();
                 let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
+                self.amd_inflight = intent;
                 Some(self.amd_apply_task(ac, request, intent))
             }
             Message::AmdReset => {
@@ -391,14 +393,24 @@ impl App {
                 self.amd_apply_failures = 0;
                 self.cpu_power_error = None;
                 let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
+                self.amd_inflight = intent;
                 Some(self.amd_apply_task(ac, initial.to_request(), intent))
             }
             Message::AmdApplied(ac, intent, result) => {
+                let was_inflight = *intent == self.amd_inflight;
+                if was_inflight {
+                    self.amd_apply_busy = false;
+                    self.amd_inflight = 0;
+                }
                 if *intent != self.sync_intent.load(Ordering::Acquire) {
-                    // A Stop/import/newer Apply owns the state now.
+                    // A Stop/import/newer Apply owns the state now; the busy
+                    // token above belongs to this writer, not the newer one.
+                    if was_inflight {
+                        self.cpu_power_status = Some("AMD keep-alive off.".to_string());
+                        self.mark_dirty();
+                    }
                     return Some(Task::none());
                 }
-                self.amd_apply_busy = false;
                 match result {
                     Ok(info) => {
                         let info = info.clone();
@@ -424,7 +436,15 @@ impl App {
                         self.state.cpu_power.set_amd_info(info);
                         self.cpu_power_error = None;
                     }
-                    Err(e) if e == PROFILE_SKIPPED_SOURCE_CHANGED => {
+                    Err(crate::cpu_power::amd::AmdApplyError::Cancelled) => {
+                        self.amd_reset_disable_keep = false;
+                        self.amd_active_source = None;
+                        self.amd_last_reassert_ms = 0;
+                        self.amd_apply_failures = 0;
+                        self.cpu_power_status = Some("AMD apply cancelled.".to_string());
+                        self.cpu_power_error = None;
+                    }
+                    Err(crate::cpu_power::amd::AmdApplyError::SourceChanged) => {
                         self.amd_reset_disable_keep = false;
                         self.amd_active_source = None;
                         self.amd_last_reassert_ms = 0;
@@ -434,16 +454,22 @@ impl App {
                         );
                         self.cpu_power_error = None;
                     }
-                    Err(e) => {
+                    Err(crate::cpu_power::amd::AmdApplyError::Failed { message, actual }) => {
                         self.amd_reset_disable_keep = false;
-                        error!("AMD power apply failed: {}", e);
+                        error!("AMD power apply failed: {}", message);
+                        if let Some(info) = actual.clone() {
+                            self.state.cpu_power.set_amd_info(info.clone());
+                            if self.amd_profile_is_ac == *ac {
+                                self.apply_amd_fields_from_snapshot(&info);
+                            }
+                        }
                         self.amd_apply_failures = self.amd_apply_failures.saturating_add(1);
                         if self.amd_apply_failures >= 3 {
                             self.cpu_power_status = Some(
                                 "AMD auto-apply failed 3 times; press Apply to retry.".to_string(),
                             );
                         }
-                        self.cpu_power_error = Some(e.to_string());
+                        self.cpu_power_error = Some(message.clone());
                     }
                 }
                 self.mark_dirty();
@@ -570,6 +596,7 @@ impl App {
                     self.cpu_power_error = None;
                     self.cpu_power_status = Some("AMD keep-alive on.".to_string());
                     let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
+                    self.amd_inflight = intent;
                     return Some(self.amd_apply_task(ac, profile.to_request(), intent));
                 }
                 if !self.cpu_power_supported() || !self.state.cpu_power.snapshot().available {
@@ -619,6 +646,7 @@ impl App {
                 self.pl_profile_retry_at_ms =
                     crate::util::monotonic_ms().saturating_add(PL_RESET_RETRY_MS);
                 self.pl_reset_disable_keep = false;
+                self.clear_reset_pending();
                 // Invalidate an older Stop/Reset queued before this start.
                 let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
                 Some(self.apply_profile_task(ac, params, intent))
@@ -631,9 +659,12 @@ impl App {
                     self.amd_active_source = None;
                     self.amd_last_reassert_ms = 0;
                     self.amd_reset_disable_keep = false;
-                    self.amd_apply_busy = false;
                     self.amd_apply_failures = 0;
-                    self.cpu_power_status = Some("AMD keep-alive off.".to_string());
+                    self.cpu_power_status = Some(if self.amd_apply_busy {
+                        "Stopping AMD keep-alive...".to_string()
+                    } else {
+                        "AMD keep-alive off.".to_string()
+                    });
                     self.mark_dirty();
                     return Some(Task::none());
                 }
@@ -670,6 +701,7 @@ impl App {
                     // A newer Apply/Start/Stop/import owns the state.
                     return Some(Task::none());
                 }
+                self.pl_profile_busy = false;
                 match result {
                     Ok(()) => {
                         self.cpu_power_error = None;
@@ -958,10 +990,11 @@ impl App {
         let sync_intent = Arc::clone(&self.sync_intent);
         Task::perform(
             async move {
-                let _guard = crate::util::cpu_power_mutex().lock().await;
+                let guard = crate::util::cpu_power_mutex().lock().await;
                 let result = crate::util::spawn_blocking_with_timeout(
                     crate::util::PAWNIO_SYNC_TIMEOUT,
                     move || {
+                        let _guard = guard;
                         if sync_intent.load(Ordering::Acquire) != intent {
                             return Err(PROFILE_SKIPPED_STALE_INTENT.to_string());
                         }
@@ -981,12 +1014,14 @@ impl App {
                             // Re-read the toggle after taking the mutex: a Stop
                             // clicked while this task waited must win.
                             let keep = crate::util::read_lock(&config).cpu_power.keep_limits;
-                            if (keep || was_sync)
+                            if sync_intent.load(Ordering::Acquire) == intent
+                                && (keep || was_sync)
                                 && let Err(e) = cpu_power.start_sync(params)
                             {
                                 warn!("Failed to restart CPU power sync after profile apply: {e}");
                             }
                         } else if was_sync
+                            && sync_intent.load(Ordering::Acquire) == intent
                             && let Some(previous) = previous_sync
                             && let Err(e) = cpu_power.start_sync(previous)
                         {
@@ -1058,6 +1093,7 @@ impl App {
         };
         self.cpu_power_error = None;
         self.pl_profile_busy = true;
+        self.clear_reset_pending();
         self.pl_profile_retry_at_ms = now_ms.saturating_add(PL_RESET_RETRY_MS);
         let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
         Some(self.apply_profile_task(ac, params, intent))
@@ -1112,6 +1148,17 @@ impl App {
         true
     }
 
+    fn clear_reset_pending(&mut self) {
+        self.state
+            .lifecycle
+            .pl_reset_pending
+            .store(false, Ordering::Release);
+        self.state
+            .lifecycle
+            .pl_reset_retry_at_ms
+            .store(0, Ordering::Release);
+    }
+
     pub(crate) fn handle_cpu_power_sync_reset(&mut self) -> Task<Message> {
         if !self.cpu_power_supported() {
             // A manual Reset that never starts must not leave the flag armed
@@ -1132,25 +1179,44 @@ impl App {
             }
         };
         let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
+        let sync_intent = Arc::clone(&self.sync_intent);
         let cpu_power = self.state.cpu_power.clone();
+        self.pl_profile_busy = true;
         Task::perform(
             async move {
-                let _guard = crate::util::cpu_power_mutex().lock().await;
+                let guard = crate::util::cpu_power_mutex().lock().await;
                 let write_result = crate::util::spawn_blocking_with_timeout(
                     crate::util::PAWNIO_SYNC_TIMEOUT,
                     move || {
-                        // Re-read intent after acquiring the mutex so a Stop
-                        // pressed while we waited is not undone.
+                        // Keep the serialization guard until the blocking write
+                        // actually exits; a timeout must not let a later
+                        // operation race this one.
+                        let _guard = guard;
+                        if sync_intent.load(Ordering::Acquire) != intent {
+                            return Err(PROFILE_SKIPPED_STALE_INTENT.to_string());
+                        }
                         let was_sync = cpu_power.sync_enabled.load(Ordering::Acquire);
                         let previous_sync = cpu_power.desired_sync_params();
                         cpu_power.stop_sync();
+                        if sync_intent.load(Ordering::Acquire) != intent {
+                            return Err(PROFILE_SKIPPED_STALE_INTENT.to_string());
+                        }
                         let result =
                             crate::cpu_power::write_bios_defaults(&bios).map_err(|e| e.to_string());
-                        if let Some(params) =
-                            sync_restart_after_reset(was_sync, result.is_ok(), previous_sync)
+                        if result.is_ok()
+                            && sync_intent.load(Ordering::Acquire) == intent
+                            && let Some(params) =
+                                sync_restart_after_reset(was_sync, true, previous_sync)
                             && let Err(e) = cpu_power.start_sync(params)
                         {
                             warn!("Failed to restart CPU power sync after reset: {}", e);
+                        } else if result.is_err()
+                            && was_sync
+                            && sync_intent.load(Ordering::Acquire) == intent
+                            && let Some(previous) = previous_sync
+                            && let Err(e) = cpu_power.start_sync(previous)
+                        {
+                            warn!("Failed to restore CPU power sync after reset: {}", e);
                         }
                         result
                     },
@@ -1310,6 +1376,7 @@ impl App {
         request: crate::cpu_power::LimitRequest,
         intent: u64,
     ) -> Task<Message> {
+        let sync_intent = Arc::clone(&self.sync_intent);
         Task::perform(
             async move {
                 crate::util::spawn_blocking_with_timeout(
@@ -1320,13 +1387,24 @@ impl App {
                         // the new state.
                         if crate::cpu_power::read_ac_present().is_some_and(|current| current != ac)
                         {
-                            return Err(PROFILE_SKIPPED_SOURCE_CHANGED.to_string());
+                            return Err(crate::cpu_power::amd::AmdApplyError::SourceChanged);
                         }
-                        crate::cpu_power::apply_amd_limits(request)
+                        let expected = intent;
+                        let cancelled = || {
+                            sync_intent.load(Ordering::Acquire) != expected
+                                || crate::cpu_power::read_ac_present()
+                                    .is_some_and(|current| current != ac)
+                        };
+                        crate::cpu_power::amd::apply_amd_limits_with(request, cancelled)
                     },
                 )
                 .await
-                .unwrap_or_else(Err)
+                .unwrap_or_else(|e| {
+                    Err(crate::cpu_power::amd::AmdApplyError::Failed {
+                        message: e,
+                        actual: None,
+                    })
+                })
             },
             move |result| Message::AmdApplied(ac, intent, result),
         )
@@ -1404,6 +1482,7 @@ impl App {
         self.amd_last_reassert_ms = now_ms;
         self.cpu_power_error = None;
         let intent = self.sync_intent.fetch_add(1, Ordering::AcqRel) + 1;
+        self.amd_inflight = intent;
         Some(self.amd_apply_task(ac, profile.to_request(), intent))
     }
 
@@ -1609,15 +1688,41 @@ mod tests {
     }
 
     #[test]
+    fn clear_reset_pending_resets_both_flags() {
+        let (mut app, _) = crate::App::new(false);
+        app.state
+            .lifecycle
+            .pl_reset_pending
+            .store(true, Ordering::Release);
+        app.state
+            .lifecycle
+            .pl_reset_retry_at_ms
+            .store(42, Ordering::Release);
+        app.clear_reset_pending();
+        assert!(!app.state.lifecycle.pl_reset_pending.load(Ordering::Acquire));
+        assert_eq!(
+            app.state
+                .lifecycle
+                .pl_reset_retry_at_ms
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
     fn stale_amd_result_is_ignored() {
         use crate::app::Message;
+        use crate::cpu_power::amd::AmdApplyError;
         let (mut app, _) = crate::App::new(false);
         app.amd_apply_busy = true;
         let stale_intent = app.sync_intent.load(Ordering::Acquire).wrapping_add(1);
         let _ = app.handle_cpu_power_message(&Message::AmdApplied(
             true,
             stale_intent,
-            Err("old result".to_string()),
+            Err(AmdApplyError::Failed {
+                message: "old result".to_string(),
+                actual: None,
+            }),
         ));
         assert!(app.amd_apply_busy);
         assert!(app.cpu_power_error.is_none());
@@ -1641,21 +1746,26 @@ mod tests {
     #[test]
     fn amd_stop_invalidates_the_inflight_result() {
         use crate::app::Message;
+        use crate::cpu_power::amd::AmdApplyError;
         let (mut app, _) = crate::App::new(false);
         app.state.system.amd_cpu.store(true, Ordering::Release);
         app.amd_apply_busy = true;
         app.amd_active_source = Some(true);
         app.amd_reset_disable_keep = true;
         let old_intent = app.sync_intent.load(Ordering::Acquire);
+        app.amd_inflight = old_intent;
         let _ = app.handle_cpu_power_message(&Message::CpuPowerSyncStop);
-        assert!(!app.amd_apply_busy);
+        assert!(
+            app.amd_apply_busy,
+            "Stop must wait for the in-flight writer"
+        );
         assert_eq!(app.amd_active_source, None);
         assert!(!app.amd_reset_disable_keep);
         assert!(app.sync_intent.load(Ordering::Acquire) > old_intent);
         let _ = app.handle_cpu_power_message(&Message::AmdApplied(
             true,
             old_intent,
-            Err("old result".to_string()),
+            Err(AmdApplyError::Cancelled),
         ));
         assert!(!app.amd_apply_busy);
     }

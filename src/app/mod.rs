@@ -187,7 +187,11 @@ pub enum Message {
     AmdSlowChanged(String),
     AmdTctlChanged(String),
     AmdApply,
-    AmdApplied(bool, u64, Result<crate::cpu_power::AmdPowerInfo, String>),
+    AmdApplied(
+        bool,
+        u64,
+        Result<crate::cpu_power::AmdPowerInfo, crate::cpu_power::amd::AmdApplyError>,
+    ),
     AmdReset,
     AmdProfileSourceChanged(bool),
     AmdWriteEnabledToggled(bool),
@@ -328,6 +332,9 @@ pub struct App {
     pub amd_tctl_edit: String,
     pub amd_fields_primed: bool,
     pub amd_apply_busy: bool,
+    /// Intent of the currently dispatched AMD writer; stale results use this
+    /// to clear only their own busy state.
+    pub amd_inflight: u64,
     pub amd_profile_is_ac: bool,
     pub amd_profile_user_selected: bool,
     /// Last source whose AMD profile was applied; None until first apply.
@@ -622,6 +629,7 @@ impl App {
             amd_tctl_edit: String::new(),
             amd_fields_primed: false,
             amd_apply_busy: false,
+            amd_inflight: 0,
             amd_profile_is_ac: crate::cpu_power::read_ac_present() != Some(false),
             amd_profile_user_selected: false,
             amd_active_source: None,

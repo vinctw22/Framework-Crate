@@ -187,6 +187,7 @@ jobs:
           AppSupportURL={#MyAppURL}/issues
           AppUpdatesURL={#MyAppURL}/releases
           DefaultDirName={autopf}\Framework Crate
+          DisableDirPage=yes
           DefaultGroupName={#MyAppName}
           DisableProgramGroupPage=yes
           PrivilegesRequired=admin
@@ -232,11 +233,39 @@ jobs:
           [UninstallRun]
           ; Restore hardware defaults before the app files are removed. The
           ; uninstaller is elevated, and AppMutex keeps the app closed here.
-          Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreHardwareDefaults"
+          Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreHardwareDefaults"; Check: AppDirIsTrusted
           Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FrameworkCrateHandover"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelHandoverTask"
           Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FrameworkCrate"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelStartupTask"
-          Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-tasks"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAppTasks"
+          Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-tasks"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAppTasks"; Check: AppDirIsTrusted
 
+          [Code]
+          function PathIsUnderAutopf(const Path: String): Boolean;
+          var
+            Root: String;
+          begin
+            Root := ExpandConstant('{autopf}');
+            Result := False;
+            if Length(Path) <= Length(Root) then
+              Exit;
+            if CompareText(Copy(Path, 1, Length(Root)), Root) <> 0 then
+              Exit;
+            Result := Path[Length(Root) + 1] = '\';
+          end;
+
+          function AppDirIsTrusted: Boolean;
+          begin
+            Result := PathIsUnderAutopf(ExpandConstant('{app}')) and
+                      FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
+          end;
+
+          procedure CurStepChanged(CurStep: TSetupStep);
+          begin
+            if CurStep = ssInstall then
+            begin
+              if not PathIsUnderAutopf(ExpandConstant('{app}')) then
+                RaiseException('Framework Crate must be installed under Program Files. Uninstall the existing copy and reinstall from the installer.');
+            end;
+          end;
           [UninstallDelete]
           ; Machine-wide artifacts only; the per-user config under %APPDATA%
           ; (including config.toml and bios_defaults.toml) is preserved.

@@ -39,6 +39,7 @@ pub(crate) use startup_task::ensure_handover_log_dir;
 pub(crate) use startup_task::is_elevated;
 pub use startup_task::startup_launch_supported;
 pub use startup_task::{SingleInstanceGuard, set_startup_launch, startup_launch_enabled};
+pub(crate) use startup_task::{create_protected_directory, known_common_app_data};
 pub use system::{
     cpu_name, display_refresh_rate, display_resolution, is_amd_cpu, is_intel_cpu, os_version,
     total_memory_gb, work_area_size,

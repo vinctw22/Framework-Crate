@@ -4,6 +4,7 @@ mod ffi;
 mod limits;
 mod modules;
 mod read;
+mod staging;
 mod sync;
 mod types;
 

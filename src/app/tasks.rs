@@ -103,11 +103,12 @@ pub(crate) fn stop_sync_task(
 ) -> Task<Message> {
     Task::perform(
         async move {
-            let _guard = util::cpu_power_mutex().lock().await;
+            let guard = util::cpu_power_mutex().lock().await;
             if sync_intent.load(Ordering::Acquire) != intent {
                 return Message::CpuPowerSyncStopped;
             }
             let _ = util::spawn_blocking_with_timeout(util::PAWNIO_IO_TIMEOUT, move || {
+                let _guard = guard;
                 state.stop_sync()
             })
             .await;
