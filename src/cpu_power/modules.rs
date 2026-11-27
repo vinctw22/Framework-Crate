@@ -342,8 +342,28 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 
 static MODULES_CACHE: parking_lot::RwLock<Option<bool>> = parking_lot::RwLock::new(None);
 static AMD_MODULES_CACHE: parking_lot::RwLock<Option<bool>> = parking_lot::RwLock::new(None);
+static MODULE_RECOVERY_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Repairs a promotion interrupted by process termination before the UI reads
+/// module availability. The pinned `ModulesDir` keeps the recovery writes on
+/// the validated tree; a failure is non-fatal because a fresh download can
+/// still replace the set.
+fn recover_module_backups_once() {
+    MODULE_RECOVERY_ONCE.call_once(|| {
+        match ModulesDir::open() {
+            Ok(dir) => {
+                if let Err(e) = recover_module_backups(dir.path()) {
+                    warn!("module crash recovery failed: {e}");
+                }
+            }
+            Err(e) => warn!("module crash recovery skipped: {e}"),
+        }
+        invalidate_blob_cache();
+    });
+}
 
 fn modules_ready(cache: &parking_lot::RwLock<Option<bool>>, required: &[&str]) -> bool {
+    recover_module_backups_once();
     {
         let guard = cache.read();
         if let Some(cached) = *guard {
