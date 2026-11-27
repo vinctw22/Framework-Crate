@@ -17,6 +17,19 @@ fn sync_restart_after_reset(
     }
 }
 
+/// Whether a successful profile Apply should restart the keep-alive thread.
+/// The persisted toggle is authoritative: a Stop that raced the Apply must not
+/// be undone merely because the old sync thread was still running.
+fn restart_sync_after_apply(keep: bool) -> bool {
+    keep
+}
+
+/// On a failed Apply, only restore the previous sync thread when keep-alive is
+/// still enabled. A Stop must not be undone by the failure path either.
+fn restore_sync_after_failed_apply(keep: bool, was_sync: bool) -> bool {
+    keep && was_sync
+}
+
 impl App {
     pub(crate) fn handle_cpu_power_message(&mut self, message: &Message) -> Option<Task<Message>> {
         match message {
@@ -1010,17 +1023,19 @@ impl App {
                         cpu_power.stop_sync();
                         let result = crate::cpu_power::write_msr_pl1_pl2_public(params)
                             .map_err(|e| e.to_string());
+                        // Re-read the persisted toggle after taking the mutex:
+                        // a Stop clicked while this task waited must win. The
+                        // old `was_sync` shortcut could restart a sync thread
+                        // that Stop had already disarmed (Stop then Apply race).
+                        let keep = crate::util::read_lock(&config).cpu_power.keep_limits;
                         if result.is_ok() {
-                            // Re-read the toggle after taking the mutex: a Stop
-                            // clicked while this task waited must win.
-                            let keep = crate::util::read_lock(&config).cpu_power.keep_limits;
                             if sync_intent.load(Ordering::Acquire) == intent
-                                && (keep || was_sync)
+                                && restart_sync_after_apply(keep)
                                 && let Err(e) = cpu_power.start_sync(params)
                             {
                                 warn!("Failed to restart CPU power sync after profile apply: {e}");
                             }
-                        } else if was_sync
+                        } else if restore_sync_after_failed_apply(keep, was_sync)
                             && sync_intent.load(Ordering::Acquire) == intent
                             && let Some(previous) = previous_sync
                             && let Err(e) = cpu_power.start_sync(previous)
@@ -1503,6 +1518,8 @@ mod tests {
     use crate::cpu_power::CpuPowerInfo;
     use std::sync::atomic::Ordering;
 
+    use super::{restart_sync_after_apply, restore_sync_after_failed_apply};
+
     #[test]
     fn refresh_always_overwrites_edit_fields() {
         // Edit boxes follow the hardware on every explicit refresh; there is
@@ -1707,6 +1724,19 @@ mod tests {
                 .load(Ordering::Acquire),
             0
         );
+    }
+
+    #[test]
+    fn stop_prevents_apply_from_restarting_sync() {
+        // A Stop can win while an Apply is still waiting for the hardware
+        // mutex. The persisted keep flag must be authoritative in both the
+        // success and failure paths, even though the old sync thread was
+        // still running when the Apply task started.
+        assert!(!restart_sync_after_apply(false));
+        assert!(!restore_sync_after_failed_apply(false, true));
+        assert!(restart_sync_after_apply(true));
+        assert!(restore_sync_after_failed_apply(true, true));
+        assert!(!restore_sync_after_failed_apply(true, false));
     }
 
     #[test]

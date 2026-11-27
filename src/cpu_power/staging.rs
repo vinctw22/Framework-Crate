@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
     OPEN_EXISTING,
@@ -116,7 +116,10 @@ impl Drop for StagingDir {
     }
 }
 
-fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
+/// Opens a directory without following a junction/symlink, verifies that the
+/// opened object really is a plain directory, and pins it with DELETE access so
+/// another process cannot rename or replace it while the handle is alive.
+pub(super) fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -125,7 +128,7 @@ fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES | DELETE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -135,7 +138,7 @@ fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
     };
     if handle == INVALID_HANDLE_VALUE {
         return Err(format!(
-            "cannot open staging directory {}: {}",
+            "cannot open directory {}: {}",
             path.display(),
             std::io::Error::last_os_error()
         ));
@@ -146,7 +149,7 @@ fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     if ok == 0 {
         return Err(format!(
-            "cannot inspect staging directory {}: {}",
+            "cannot inspect directory {}: {}",
             path.display(),
             std::io::Error::last_os_error()
         ));
@@ -154,20 +157,17 @@ fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
     {
-        return Err(format!(
-            "staging path is not a plain directory: {}",
-            path.display()
-        ));
+        return Err(format!("path is not a plain directory: {}", path.display()));
     }
     Ok((file, volume, index))
 }
 
-fn file_identity(file: &File) -> Result<(u32, u64), String> {
+pub(super) fn file_identity(file: &File) -> Result<(u32, u64), String> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     if ok == 0 {
         return Err(format!(
-            "cannot inspect staging handle: {}",
+            "cannot inspect directory handle: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -234,5 +234,34 @@ mod tests {
             std::fs::remove_file(&path).is_err(),
             "no-delete share must block replacement"
         );
+    }
+
+    #[test]
+    fn open_plain_dir_blocks_rename_until_handle_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("modules");
+        std::fs::create_dir(&dir).unwrap();
+        let (handle, _, _) = open_plain_dir(&dir).unwrap();
+        let renamed = root.path().join("renamed");
+        assert!(
+            std::fs::rename(&dir, &renamed).is_err(),
+            "directory handle must block replacement"
+        );
+        drop(handle);
+        std::fs::rename(&dir, &renamed).expect("rename after handle drop");
+    }
+
+    #[test]
+    fn open_plain_dir_allows_child_operations() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("modules");
+        std::fs::create_dir(&dir).unwrap();
+        let (handle, _, _) = open_plain_dir(&dir).unwrap();
+        let child = dir.join("module.bin");
+        std::fs::write(&child, b"data").unwrap();
+        let renamed = dir.join("module.bin.new");
+        std::fs::rename(&child, &renamed).unwrap();
+        std::fs::remove_file(&renamed).unwrap();
+        drop(handle);
     }
 }

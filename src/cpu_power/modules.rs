@@ -4,12 +4,13 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tracing::{debug, warn};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-use super::staging::{StagingDir, lock_zip};
+use super::staging::{StagingDir, file_identity, lock_zip, open_plain_dir};
 
 const MODULES_DIR_NAME: &str = "modules";
 /// Marker file recording which upstream tag the local bins came from.
@@ -227,25 +228,73 @@ fn modules_dir() -> std::path::PathBuf {
     base.join("framework-crate").join(MODULES_DIR_NAME)
 }
 
-/// Creates the modules dir and refuses symlinks/junctions, mirroring
-/// `config::config_path`: a planted junction would redirect the ZIP
-/// download, staging, and promote outside the user profile.
-fn validated_modules_dir() -> Result<std::path::PathBuf, String> {
-    let dir = modules_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create modules directory: {e}"))?;
-    if std::fs::symlink_metadata(&dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-        || crate::config::dir_has_reparse_point(&dir)
-    {
-        return Err(format!(
-            "modules directory is a symlink or junction, refusing: {}",
-            dir.display()
-        ));
+/// Holds the user-writable modules directory open for the whole download and
+/// promotion window. The no-delete share mode stops a same-user process from
+/// renaming it and substituting a junction. The parent is pinned too, because
+/// replacing `framework-crate` would otherwise move the final path as well.
+pub(super) struct ModulesDir {
+    path: PathBuf,
+    parent: PathBuf,
+    handle: std::fs::File,
+    volume_serial: u32,
+    file_index: u64,
+    parent_handle: std::fs::File,
+    parent_volume_serial: u32,
+    parent_file_index: u64,
+}
+
+impl ModulesDir {
+    fn open() -> Result<Self, String> {
+        let path = modules_dir();
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("failed to create modules directory: {e}"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "modules directory has no parent".to_string())?
+            .to_path_buf();
+        let (parent_handle, parent_volume_serial, parent_file_index) = open_plain_dir(&parent)?;
+        let (handle, volume_serial, file_index) = open_plain_dir(&path)?;
+        Ok(Self {
+            path,
+            parent,
+            handle,
+            volume_serial,
+            file_index,
+            parent_handle,
+            parent_volume_serial,
+            parent_file_index,
+        })
     }
-    std::fs::canonicalize(&dir)
-        .map_err(|e| format!("failed to canonicalize modules directory: {e}"))
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Re-checks both pinned directory handles. The DELETE access held by
+    /// `open_plain_dir` plus the no-delete share mode blocks replacement of
+    /// either directory; the handle identities then stay stable.
+    fn verify_same(&self) -> Result<(), String> {
+        for (handle, path, volume, index) in [
+            (
+                &self.handle,
+                &self.path,
+                self.volume_serial,
+                self.file_index,
+            ),
+            (
+                &self.parent_handle,
+                &self.parent,
+                self.parent_volume_serial,
+                self.parent_file_index,
+            ),
+        ] {
+            let (current_volume, current_index) = file_identity(handle)?;
+            if current_volume != volume || current_index != index {
+                return Err(format!("directory identity changed: {}", path.display()));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
@@ -538,7 +587,7 @@ fn run_extraction_with_cap(
 /// promotes only the expected bins into `dir`.
 fn extract_staged_zip(
     zip_tmp: &std::path::Path,
-    dir: &std::path::Path,
+    dir: &ModulesDir,
     work: &StagingDir,
 ) -> Result<(), String> {
     let result = extract_staged_zip_inner(zip_tmp, dir, work);
@@ -553,7 +602,7 @@ fn extract_staged_zip(
 
 fn extract_staged_zip_inner(
     zip_tmp: &std::path::Path,
-    dir: &std::path::Path,
+    dir: &ModulesDir,
     work: &StagingDir,
 ) -> Result<(), String> {
     // Hold a read-only handle for the whole pre-list + extraction window; a
@@ -679,7 +728,10 @@ fn extract_staged_zip_inner(
     }
 
     // 5. Promote with backups so a failed replace never destroys the old set.
-    promote_modules(&extract, dir)?;
+    // Re-check the destination after the (possibly long) download; the
+    // no-delete handles held by `dir` keep the path pinned.
+    dir.verify_same()?;
+    promote_modules(&extract, dir.path())?;
     invalidate_blob_cache();
     Ok(())
 }
@@ -749,21 +801,75 @@ fn promote_modules(src: &std::path::Path, dst: &std::path::Path) -> Result<(), S
                 return Err(format!("staged {name} is unavailable: {e}"));
             }
         }
-        let temporary = dst.join(format!("{name}.new-{nonce}"));
-        let result = std::fs::copy(&source, &temporary)
-            .and_then(|_| std::fs::rename(&temporary, dst.join(name)));
+        let target = dst.join(name);
+        // Prefer a rename from the private staging tree: it replaces the
+        // destination directory entry without following a pre-created
+        // hardlink/symlink. Different-volume AppData needs a copy fallback.
+        let result = match std::fs::rename(&source, &target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(17) => copy_new_module(&source, &target, &nonce),
+            Err(e) => Err(e),
+        };
         if let Err(e) = result {
-            let _ = std::fs::remove_file(&temporary);
             rollback_promote(&installed, &backups);
             return Err(format!("failed to promote {name}: {e}"));
         }
-        installed.push(dst.join(name));
+        installed.push(target);
     }
 
     for (_, backup) in backups {
         let _ = std::fs::remove_file(backup);
     }
     Ok(())
+}
+
+/// Cross-volume fallback. The temporary file is created with `create_new`, so
+/// a predictable `.new-*` hardlink planted in the user-writable modules folder
+/// cannot redirect the elevated write; the no-share-write handle also keeps a
+/// same-user writer out until the copy is complete.
+fn copy_new_module(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    nonce: &str,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let mut input = std::fs::File::open(source)?;
+    let base = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("module");
+    for attempt in 0..8 {
+        let temporary = target.with_file_name(format!("{base}.new-{nonce}-{attempt}"));
+        let mut output = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+        drop(output);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(e);
+        }
+        match std::fs::rename(&temporary, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(e);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "cannot allocate a temporary module file",
+    ))
 }
 
 fn rollback_promote(
@@ -811,7 +917,7 @@ fn pinned_modules_url() -> String {
 /// Downloads the latest official signed PawnIO Modules release and extracts
 /// the blobs. PawnIO verifies the module signatures when they are loaded.
 pub fn download_and_extract_modules() -> Result<(), String> {
-    let dir = validated_modules_dir()?;
+    let dir = ModulesDir::open()?;
 
     // Primary: latest signed release. Fallback: last-known release when the
     // GitHub API is unreachable; keep existing complete modules instead of
@@ -824,7 +930,8 @@ pub fn download_and_extract_modules() -> Result<(), String> {
     });
     if using_fallback
         && REQUIRED_MODULES.iter().all(|name| {
-            dir.join(name)
+            dir.path()
+                .join(name)
                 .metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
         })
@@ -838,7 +945,10 @@ pub fn download_and_extract_modules() -> Result<(), String> {
     let work = StagingDir::create()?;
     match try_curl_download(&url, &dir, &work) {
         Ok(()) => {
-            debug!("PawnIO modules extracted via curl to {}", dir.display());
+            debug!(
+                "PawnIO modules extracted via curl to {}",
+                dir.path().display()
+            );
             return Ok(());
         }
         Err(e) => {
@@ -906,14 +1016,17 @@ pub fn download_and_extract_modules() -> Result<(), String> {
         return Err(format!("{} — {}", e, manual_download_hint()));
     }
     if let Some(tag) = tag_from_modules_url(&url) {
-        persist_local_modules_version(&dir, &tag);
+        persist_local_modules_version(dir.path(), &tag);
     }
 
-    debug!("PawnIO modules extracted successfully to {}", dir.display());
+    debug!(
+        "PawnIO modules extracted successfully to {}",
+        dir.path().display()
+    );
     Ok(())
 }
 
-fn try_curl_download(url: &str, dir: &std::path::Path, work: &StagingDir) -> Result<(), String> {
+fn try_curl_download(url: &str, dir: &ModulesDir, work: &StagingDir) -> Result<(), String> {
     // Download into the private work directory; the handle held by
     // extract_staged_zip blocks replacement during pre-list/extract.
     let zip_tmp = work.zip_path();
@@ -957,7 +1070,7 @@ fn try_curl_download(url: &str, dir: &std::path::Path, work: &StagingDir) -> Res
     if res.is_ok()
         && let Some(tag) = tag_from_modules_url(url)
     {
-        persist_local_modules_version(dir, &tag);
+        persist_local_modules_version(dir.path(), &tag);
     }
     res
 }
@@ -1005,9 +1118,9 @@ pub fn pawnio_modules_version() -> String {
 
 /// Opens modules directory in Explorer (the dir actually in use, else target).
 pub fn open_modules_dir() -> Result<(), String> {
-    let dir = validated_modules_dir().map_err(|e| e.to_string())?;
+    let dir = ModulesDir::open()?;
     std::process::Command::new(crate::util::system32_exe("explorer.exe"))
-        .arg(&dir)
+        .arg(dir.path())
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -1105,6 +1218,57 @@ mod tests {
                 format!("old-{name}")
             );
         }
+    }
+
+    #[test]
+    fn rename_replaces_hardlinked_target_without_following_it() {
+        // The same-volume promote path relies on rename replacing the
+        // destination entry, not writing through a pre-created hardlink.
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let protected = tempfile::tempdir().unwrap();
+        let protected_file = protected.path().join("protected.txt");
+        std::fs::write(&protected_file, "keep").unwrap();
+        let source = src.path().join(INTEL_MSR_FILE);
+        let target = dst.path().join(INTEL_MSR_FILE);
+        std::fs::write(&source, "new-module").unwrap();
+        std::fs::hard_link(&protected_file, &target).unwrap();
+
+        std::fs::rename(&source, &target).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&protected_file).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new-module");
+    }
+
+    #[test]
+    fn cross_volume_copy_does_not_follow_preexisting_new_hardlink() {
+        // A predictable .new-* path in the user-writable modules folder must
+        // not be followed by the elevated writer. create_new() rejects the
+        // planted hardlink and the next attempt uses a fresh name.
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let protected = tempfile::tempdir().unwrap();
+        let protected_file = protected.path().join("protected.txt");
+        std::fs::write(&protected_file, "keep").unwrap();
+
+        let source = src.path().join(INTEL_MSR_FILE);
+        std::fs::write(&source, "new-module").unwrap();
+        let target = dst.path().join(INTEL_MSR_FILE);
+        std::fs::hard_link(
+            &protected_file,
+            dst.path().join(format!("{INTEL_MSR_FILE}.new-test-0")),
+        )
+        .unwrap();
+
+        copy_new_module(&source, &target, "test").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&protected_file).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new-module");
+        assert!(
+            !dst.path()
+                .join(format!("{INTEL_MSR_FILE}.new-test-1"))
+                .exists()
+        );
     }
 
     #[test]
