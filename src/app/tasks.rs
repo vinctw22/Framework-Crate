@@ -101,21 +101,24 @@ pub(crate) fn stop_sync_task(
     sync_intent: Arc<AtomicU64>,
     intent: u64,
 ) -> Task<Message> {
-    Task::perform(
-        async move {
-            let guard = util::cpu_power_mutex().lock().await;
-            if sync_intent.load(Ordering::Acquire) != intent {
-                return Message::CpuPowerSyncStopped;
-            }
-            let _ = util::spawn_blocking_with_timeout(util::PAWNIO_IO_TIMEOUT, move || {
-                let _guard = guard;
-                state.stop_sync()
-            })
-            .await;
-            Message::CpuPowerSyncStopped
-        },
-        |msg| msg,
-    )
+    Task::perform(stop_sync_inner(state, sync_intent, intent), |msg| msg)
+}
+
+async fn stop_sync_inner(
+    state: crate::cpu_power::CpuPowerState,
+    sync_intent: Arc<AtomicU64>,
+    intent: u64,
+) -> Message {
+    let guard = util::cpu_power_mutex().lock().await;
+    if sync_intent.load(Ordering::Acquire) != intent {
+        return Message::CpuPowerSyncStopped;
+    }
+    let _ = util::spawn_blocking_with_timeout(util::PAWNIO_IO_TIMEOUT, move || {
+        let _guard = guard;
+        state.stop_sync()
+    })
+    .await;
+    Message::CpuPowerSyncStopped
 }
 
 /// Self-rescheduling UI tick via tokio::time to avoid busy polling.
@@ -126,4 +129,42 @@ pub(crate) fn tick_task(ms: u64) -> Task<Message> {
         },
         |_| Message::Tick,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu_power::CpuPowerState;
+
+    #[tokio::test]
+    async fn superseded_stop_leaves_the_sync_thread_for_the_newer_apply() {
+        let state = CpuPowerState::default();
+        state.sync_enabled.store(true, Ordering::Release);
+        let intent = Arc::new(AtomicU64::new(1));
+
+        // Hold the hardware mutex so the Stop task is queued. A following
+        // Apply increments the intent while Stop waits; Stop must then leave
+        // the thread alone, and the Apply path performs the actual stop.
+        let guard = util::cpu_power_mutex().lock().await;
+        let stop = stop_sync_inner(state.clone(), Arc::clone(&intent), 1);
+        intent.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        let _ = stop.await;
+
+        assert!(
+            state.sync_enabled.load(Ordering::Acquire),
+            "stale Stop must leave the sync thread for the newer Apply"
+        );
+        state.stop_sync();
+        assert!(!state.sync_enabled.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn matching_stop_stops_the_sync_thread() {
+        let state = CpuPowerState::default();
+        state.sync_enabled.store(true, Ordering::Release);
+        let intent = Arc::new(AtomicU64::new(1));
+        let _ = stop_sync_inner(state.clone(), intent, 1).await;
+        assert!(!state.sync_enabled.load(Ordering::Acquire));
+    }
 }
