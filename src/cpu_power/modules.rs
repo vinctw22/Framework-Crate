@@ -235,34 +235,61 @@ fn modules_dir() -> std::path::PathBuf {
 pub(super) struct ModulesDir {
     path: PathBuf,
     parent: PathBuf,
+    root: Option<PathBuf>,
     handle: std::fs::File,
     volume_serial: u32,
     file_index: u64,
     parent_handle: std::fs::File,
     parent_volume_serial: u32,
     parent_file_index: u64,
+    root_handle: Option<std::fs::File>,
+    root_volume_serial: u32,
+    root_file_index: u64,
 }
 
 impl ModulesDir {
     fn open() -> Result<Self, String> {
-        let path = modules_dir();
+        Self::open_at(modules_dir())
+    }
+
+    fn open_at(path: PathBuf) -> Result<Self, String> {
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("failed to create modules directory: {e}"))?;
         let parent = path
             .parent()
             .ok_or_else(|| "modules directory has no parent".to_string())?
             .to_path_buf();
+        let root = parent.parent().map(Path::to_path_buf);
         let (parent_handle, parent_volume_serial, parent_file_index) = open_plain_dir(&parent)?;
         let (handle, volume_serial, file_index) = open_plain_dir(&path)?;
+        // Pin one more level (`%APPDATA%`) when it is a normal directory;
+        // redirected roaming profiles may be reparse points, so skipping this
+        // optional pin keeps module downloads working there.
+        let (root_handle, root_volume_serial, root_file_index) = match root.as_deref() {
+            Some(root) => match open_plain_dir(root) {
+                Ok((handle, volume_serial, file_index)) => {
+                    (Some(handle), volume_serial, file_index)
+                }
+                Err(e) => {
+                    tracing::debug!("cannot pin modules root {}: {e}", root.display());
+                    (None, 0, 0)
+                }
+            },
+            None => (None, 0, 0),
+        };
         Ok(Self {
             path,
             parent,
+            root,
             handle,
             volume_serial,
             file_index,
             parent_handle,
             parent_volume_serial,
             parent_file_index,
+            root_handle,
+            root_volume_serial,
+            root_file_index,
         })
     }
 
@@ -270,9 +297,9 @@ impl ModulesDir {
         &self.path
     }
 
-    /// Re-checks both pinned directory handles. The DELETE access held by
+    /// Re-checks the pinned directory handles. The DELETE access held by
     /// `open_plain_dir` plus the no-delete share mode blocks replacement of
-    /// either directory; the handle identities then stay stable.
+    /// each pinned directory; the handle identities then stay stable.
     fn verify_same(&self) -> Result<(), String> {
         for (handle, path, volume, index) in [
             (
@@ -291,6 +318,12 @@ impl ModulesDir {
             let (current_volume, current_index) = file_identity(handle)?;
             if current_volume != volume || current_index != index {
                 return Err(format!("directory identity changed: {}", path.display()));
+            }
+        }
+        if let (Some(root), Some(handle)) = (&self.root, &self.root_handle) {
+            let (current_volume, current_index) = file_identity(handle)?;
+            if current_volume != self.root_volume_serial || current_index != self.root_file_index {
+                return Err(format!("directory identity changed: {}", root.display()));
             }
         }
         Ok(())
@@ -888,6 +921,73 @@ fn restore_backups(backups: &[(std::path::PathBuf, std::path::PathBuf)]) {
     }
 }
 
+/// Repairs a promotion interrupted by process termination: restore the newest
+/// `.bak-*` for each module and drop abandoned `.new-*` files.
+///
+/// `promote_modules` normally rolls back on handled errors. This covers the
+/// harder case where the process dies after the old files were renamed but
+/// before the new set was installed.
+fn recover_module_backups(dir: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read modules directory failed: {e}")),
+    };
+    let mut backups: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
+    let mut temporaries: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read modules entry failed: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        for module in REQUIRED_MODULES {
+            if name.starts_with(&format!("{module}.bak-")) {
+                let modified = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                backups.push((module.to_string(), entry.path(), modified));
+                break;
+            }
+            if name.starts_with(&format!("{module}.new-")) {
+                temporaries.push(entry.path());
+                break;
+            }
+        }
+    }
+    if backups.is_empty() && temporaries.is_empty() {
+        return Ok(());
+    }
+
+    for module in REQUIRED_MODULES {
+        let mut candidates: Vec<&(String, PathBuf, std::time::SystemTime)> = backups
+            .iter()
+            .filter(|(name, _, _)| name == module)
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_by_key(|(_, _, modified)| *modified);
+        let (_, backup, _) = candidates.pop().expect("non-empty candidates");
+        let target = dir.join(module);
+        if target.exists() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("cannot replace partial {module}: {e}"))?;
+        }
+        std::fs::rename(backup, &target)
+            .map_err(|e| format!("cannot restore {module} backup: {e}"))?;
+        for (_, stale, _) in candidates {
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+    for temporary in temporaries {
+        let _ = std::fs::remove_file(temporary);
+    }
+    tracing::warn!(
+        "recovered an interrupted module promotion in {}",
+        dir.display()
+    );
+    Ok(())
+}
+
 /// Size sanity check before extraction: rejects truncated downloads below and
 /// wrong-file/decompression-bomb candidates above.
 fn check_zip_size(zip_tmp: &std::path::Path) -> Result<(), String> {
@@ -918,6 +1018,9 @@ fn pinned_modules_url() -> String {
 /// the blobs. PawnIO verifies the module signatures when they are loaded.
 pub fn download_and_extract_modules() -> Result<(), String> {
     let dir = ModulesDir::open()?;
+    if let Err(e) = recover_module_backups(dir.path()) {
+        warn!("module crash recovery failed: {e}");
+    }
 
     // Primary: latest signed release. Fallback: last-known release when the
     // GitHub API is unreachable; keep existing complete modules instead of
@@ -1269,6 +1372,85 @@ mod tests {
                 .join(format!("{INTEL_MSR_FILE}.new-test-1"))
                 .exists()
         );
+    }
+
+    #[test]
+    fn recover_restores_interrupted_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(INTEL_MSR_FILE), "partial-new").unwrap();
+        std::fs::write(dir.path().join(format!("{INTEL_MSR_FILE}.bak-test")), "old").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{INTEL_MCHBAR_FILE}.new-test")),
+            "temporary",
+        )
+        .unwrap();
+
+        recover_module_backups(dir.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(INTEL_MSR_FILE)).unwrap(),
+            "old"
+        );
+        assert!(
+            !dir.path()
+                .join(format!("{INTEL_MSR_FILE}.bak-test"))
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join(format!("{INTEL_MCHBAR_FILE}.new-test"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn modules_dir_pins_root_and_parent() {
+        let base = tempfile::tempdir().unwrap();
+        let appdata = base.path().join("appdata");
+        let app = appdata.join("framework-crate");
+        let modules = app.join("modules");
+        std::fs::create_dir_all(&modules).unwrap();
+
+        let dir = ModulesDir::open_at(modules).unwrap();
+        dir.verify_same().unwrap();
+        assert!(
+            std::fs::rename(&app, base.path().join("renamed-app")).is_err(),
+            "parent pin must block rename"
+        );
+        assert!(
+            std::fs::rename(&appdata, base.path().join("renamed-appdata")).is_err(),
+            "root pin must block rename"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn modules_dir_skips_reparse_root() {
+        // A redirected %APPDATA% is commonly a junction. The optional root
+        // pin must skip it instead of blocking module downloads.
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("target");
+        let link = base.path().join("redirected-appdata");
+        std::fs::create_dir_all(target.join("framework-crate").join("modules")).unwrap();
+        let link_text = link.to_string_lossy().into_owned();
+        let target_text = target.to_string_lossy().into_owned();
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link_text.as_str(),
+                target_text.as_str(),
+            ])
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        let modules = link.join("framework-crate").join("modules");
+        let dir = ModulesDir::open_at(modules).unwrap();
+        dir.verify_same().unwrap();
+        drop(dir);
+        std::fs::remove_dir(&link).unwrap();
     }
 
     #[test]

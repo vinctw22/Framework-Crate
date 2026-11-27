@@ -258,10 +258,14 @@ fn create_handover_task(charge_limit: Option<u8>) -> Result<(), String> {
             return Ok(());
         }
     };
-    // Do this before the first handover: a pre-created directory must be
-    // re-owned/re-ACLed (or rejected if it is a junction), not trusted.
+    // The sign-out fan handover must still run if the audit directory cannot
+    // be secured: `handover::Trace::open` re-checks the directory and disables
+    // logging rather than following a junction. Failing closed here would
+    // leave manual/curve fan control active at sign-out.
     if let Err(e) = secure_handover_log_dir() {
-        tracing::warn!("cannot secure handover log directory: {e}");
+        tracing::warn!(
+            "cannot secure handover log directory: {e}; handover will run with trace disabled"
+        );
     }
     let exe_str = exe.to_str().ok_or("exe path is not valid UTF-8")?;
     // current_exe() can be verbatim when launched via a long/UNC path; the
