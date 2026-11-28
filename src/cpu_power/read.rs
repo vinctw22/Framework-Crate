@@ -1,6 +1,6 @@
 //! Reading the current PL1/PL2 limits through the PawnIO modules.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 use super::ffi::{exec_ioctl, open_handle};
@@ -38,6 +38,11 @@ struct PackagePowerState {
 }
 
 impl PackagePowerState {
+    fn needs_warmup(&self) -> bool {
+        self.last_at
+            .is_none_or(|last_at| last_at.elapsed() > Duration::from_secs(60))
+    }
+
     fn sample(&mut self, raw: u32, energy_unit: f64, now: Instant) -> Option<f64> {
         let Some(previous_at) = self.last_at else {
             self.last_raw = raw;
@@ -160,8 +165,25 @@ pub(super) fn read_cpu_power() -> CpuPowerInfo {
         let mut out = [0u64; 1];
         match exec_ioctl(handle, "ioctl_read_msr", &[0x611], &mut out) {
             Ok(_) => {
+                // The first sample after startup or a >60s hidden/sleep gap
+                // only establishes the baseline. Read a second time 100ms
+                // later so the card gets an immediate value instead of
+                // waiting another 5s poll.
+                let warmup = PACKAGE_POWER.lock().needs_warmup();
                 let now = Instant::now();
-                info.package_watts = PACKAGE_POWER.lock().sample(out[0] as u32, unit, now);
+                if warmup {
+                    PACKAGE_POWER.lock().sample(out[0] as u32, unit, now);
+                    std::thread::sleep(Duration::from_millis(100));
+                    let mut again = [0u64; 1];
+                    if exec_ioctl(handle, "ioctl_read_msr", &[0x611], &mut again).is_ok() {
+                        info.package_watts =
+                            PACKAGE_POWER
+                                .lock()
+                                .sample(again[0] as u32, unit, Instant::now());
+                    }
+                } else {
+                    info.package_watts = PACKAGE_POWER.lock().sample(out[0] as u32, unit, now);
+                }
                 debug!("Package power: {:?} W", info.package_watts);
             }
             Err(reason) => {
@@ -344,6 +366,18 @@ mod tests {
             wrapped.sample(8191, unit, t1 + Duration::from_secs(61)),
             None
         );
+    }
+
+    #[test]
+    fn package_power_warms_up_after_start_or_long_gap() {
+        use std::time::Duration;
+
+        let mut state = PackagePowerState::default();
+        assert!(state.needs_warmup());
+        state.sample(1000, 1.0 / 16384.0, Instant::now());
+        assert!(!state.needs_warmup());
+        state.last_at = Some(Instant::now() - Duration::from_secs(61));
+        assert!(state.needs_warmup());
     }
 
     #[test]

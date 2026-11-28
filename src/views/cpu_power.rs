@@ -15,6 +15,10 @@ pub(crate) fn turbo_text(now_ghz: Option<f64>, limit_ghz: Option<f64>) -> Option
     }
 }
 
+fn package_text(package_watts: Option<f64>) -> String {
+    package_watts.map_or_else(|| "—".to_string(), |watts| format!("{watts:.1}W"))
+}
+
 /// Read-only AMD CPU Power card. Writes land in a later phase; this card
 /// exists so AMD users can verify the RyzenSMU session and PM-table values.
 fn amd_power_section(snap: &ViewSnapshot) -> Element<'_, Message> {
@@ -466,17 +470,20 @@ pub(crate) fn cpu_power_section(snap: &ViewSnapshot) -> Element<'_, Message> {
             }),
     ]
     .spacing(4);
-    if let Some(package_watts) = info.package_watts {
-        limit_row = limit_row
-            .push(text("  Package:".to_string()).size(FONT_BODY))
-            .push(
-                text(format!("{:.1}W", package_watts))
-                    .size(FONT_BODY)
-                    .style(move |_theme| iced::widget::text::Style {
-                        color: Some(pal.header),
-                    }),
-            );
-    }
+    limit_row = limit_row
+        .push(text("  Package:".to_string()).size(FONT_BODY))
+        .push(match info.package_watts {
+            Some(package_watts) => text(package_text(Some(package_watts)))
+                .size(FONT_BODY)
+                .style(move |_theme| iced::widget::text::Style {
+                    color: Some(pal.header),
+                }),
+            None => text(package_text(None))
+                .size(FONT_BODY)
+                .style(move |_theme| iced::widget::text::Style {
+                    color: Some(pal.gray),
+                }),
+        });
     content = content.push(limit_row);
     // Turbo telemetry is display-only: current/limit, whichever was readable.
     if let Some(t) = turbo_text(info.turbo_now_ghz, info.turbo_limit_ghz) {
@@ -771,4 +778,16 @@ pub(crate) fn cpu_power_section(snap: &ViewSnapshot) -> Element<'_, Message> {
     }
 
     content.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::package_text;
+
+    #[test]
+    fn package_text_keeps_layout_with_placeholder() {
+        assert_eq!(package_text(None), "—");
+        assert_eq!(package_text(Some(8.2)), "8.2W");
+        assert_eq!(package_text(Some(0.0)), "0.0W");
+    }
 }
