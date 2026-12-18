@@ -22,7 +22,7 @@ pub(super) enum ExeLocation {
 }
 
 /// Resolves `exe` and checks that it and every directory up to the Program
-/// Files root are protected from broad-group writes/deletes.
+/// Files root are protected by the owner/modify-ACE allowlist.
 ///
 /// Returns `Allowed(canonical)` for a safe installed copy, `Portable` when the
 /// exe is outside Program Files, and `Err` when the path or ACL cannot be
@@ -67,13 +67,14 @@ fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
-/// Rejects a path whose DACL grants broad-group write or delete rights.
-fn reject_broad_acl(path: &Path) -> Result<(), String> {
-    let broad = crate::config::has_broad_modify_ace(path)
+/// Rejects a path whose owner or modify ACEs are not Administrators, SYSTEM,
+/// or TrustedInstaller.
+fn reject_untrusted_acl(path: &Path) -> Result<(), String> {
+    let untrusted = crate::config::has_untrusted_modify_ace(path)
         .map_err(|e| format!("cannot verify the ACL of {}: {e}", path.display()))?;
-    if broad {
+    if untrusted {
         return Err(format!(
-            "{} grants write or delete access to a broad group; refusing to register a privileged task that runs a replaceable exe",
+            "{} grants modify access to an untrusted principal; refusing to register a privileged task that runs a replaceable exe",
             path.display()
         ));
     }
@@ -92,7 +93,7 @@ fn check_exe_acl_chain(exe: &Path, root: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no parent directory", exe.display()))?
         .to_path_buf();
     loop {
-        reject_broad_acl(&dir)?;
+        reject_untrusted_acl(&dir)?;
         if paths_equal_ci(&dir, root) {
             break;
         }
@@ -107,7 +108,7 @@ fn check_exe_acl_chain(exe: &Path, root: &Path) -> Result<(), String> {
             })?
             .to_path_buf();
     }
-    reject_broad_acl(exe)
+    reject_untrusted_acl(exe)
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@
 //
 // Split from config.rs: broad-group write ACE detection and removal
 // live here. The config-save path is best-effort and fail-open; the
-// `has_broad_modify_ace` variant is fail-closed because it gates registration
-// of a SYSTEM scheduled task.
+// `has_untrusted_modify_ace` variant is fail-closed because it gates
+// registration of a SYSTEM scheduled task.
 
 /// Write-like rights: writing/appending data, taking ownership, or changing
 /// the DACL all let Everyone rewrite or re-permission the file.
@@ -15,12 +15,12 @@ const WORLD_WRITE_MASK: u32 = {
     FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | WRITE_DAC | WRITE_OWNER
 };
 
-/// Rights that let a non-administrator replace or re-permission an object.
+/// Rights that let a non-trusted principal replace or re-permission an object.
 ///
 /// `DELETE` and `FILE_DELETE_CHILD` matter here: replacing a directory (or an
 /// exe inside it) is enough to hijack a SYSTEM task even when no data-write
 /// ACE is present.
-const BROAD_MODIFY_MASK: u32 = {
+const PRIVILEGED_MODIFY_MASK: u32 = {
     use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
@@ -189,35 +189,237 @@ fn file_has_world_write_ace(path: &std::path::Path) -> bool {
     acl_grants(path, WORLD_WRITE_MASK, &watched, false).unwrap_or(false)
 }
 
-/// Fail-closed check for paths that a SYSTEM task will execute.
-///
-/// Unlike [`file_has_world_write_ace`], a query failure or a malformed DACL is
-/// an error, and a NULL DACL counts as broad access. Watched SIDs include
-/// Interactive and Remote Desktop Users in addition to Everyone, Users and
-/// Authenticated Users, and the mask includes delete rights because replacing
-/// any directory in the chain is enough to replace the executable.
-pub(crate) fn has_broad_modify_ace(path: &std::path::Path) -> Result<bool, String> {
-    use windows_sys::Win32::Security::{
-        WinAuthenticatedUserSid, WinBuiltinRemoteDesktopUsersSid, WinBuiltinUsersSid,
-        WinInteractiveSid, WinWorldSid,
-    };
-    const WATCHED: [windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE; 5] = [
-        WinWorldSid,
-        WinBuiltinUsersSid,
-        WinAuthenticatedUserSid,
-        WinInteractiveSid,
-        WinBuiltinRemoteDesktopUsersSid,
-    ];
-    let watched = well_known_sids(&WATCHED);
-    if watched.len() != WATCHED.len() {
-        // Partial resolution would silently skip a group; fail closed.
+/// Fixed SID of `NT SERVICE\TrustedInstaller`. Program Files and many system
+/// binaries are owned by this service, but Windows SDK does not expose it as a
+/// well-known SID constant.
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+fn sid_len(sid: *const u8) -> usize {
+    // SAFETY: callers only pass pointers to a SID with at least 8 bytes.
+    unsafe { 8 + 4 * (*sid.add(1) as usize) }
+}
+
+/// Builds the only SIDs allowed to hold modify rights on a privileged path.
+fn trusted_sids() -> Result<Vec<(Vec<u8>, usize)>, String> {
+    use windows_sys::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+
+    let mut sids = well_known_sids(&[WinBuiltinAdministratorsSid, WinLocalSystemSid]);
+    if sids.len() != 2 {
+        return Err("cannot build Administrators/SYSTEM SIDs for ACL check".to_string());
+    }
+    sids.push(sid_from_string(TRUSTED_INSTALLER_SID)?);
+    Ok(sids)
+}
+
+fn sid_from_string(value: &str) -> Result<(Vec<u8>, usize), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::core::PCWSTR;
+
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sid: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: null-terminated string; sid is freed below.
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr() as PCWSTR, &mut sid) };
+    if ok == 0 || sid.is_null() {
         return Err(format!(
-            "cannot build all well-known SIDs for ACL check ({} of {})",
-            watched.len(),
-            WATCHED.len()
+            "cannot create TrustedInstaller SID: {}",
+            std::io::Error::last_os_error()
         ));
     }
-    acl_grants(path, BROAD_MODIFY_MASK, &watched, true)
+    let len = sid_len(sid as *const u8);
+    // SAFETY: ConvertStringSidToSidW returned a valid SID of len bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(sid as *const u8, len).to_vec() };
+    // SAFETY: SID was allocated by ConvertStringSidToSidW above.
+    unsafe { LocalFree(sid) };
+    Ok((bytes, len))
+}
+
+struct SecurityInfo {
+    owner: *mut core::ffi::c_void,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    sd: *mut core::ffi::c_void,
+}
+
+impl SecurityInfo {
+    fn open(path: &std::path::Path, info: u32) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{ACL, PSECURITY_DESCRIPTOR};
+        use windows_sys::core::PCWSTR;
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut owner: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: null-terminated path; owner/DACL point into sd, freed on Drop.
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr() as PCWSTR,
+                SE_FILE_OBJECT,
+                info,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if err != 0 || sd.is_null() {
+            if !sd.is_null() {
+                // SAFETY: sd was allocated by the call above.
+                unsafe { LocalFree(sd) };
+            }
+            return Err(format!(
+                "cannot read security descriptor for {}: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(err as i32)
+            ));
+        }
+        Ok(Self { owner, dacl, sd })
+    }
+}
+
+impl Drop for SecurityInfo {
+    fn drop(&mut self) {
+        // SAFETY: sd was allocated by GetNamedSecurityInfoW.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.sd) };
+    }
+}
+
+#[cfg(test)]
+fn acl_has_untrusted_ace(
+    path: &std::path::Path,
+    mask: u32,
+    trusted: &[(Vec<u8>, usize)],
+) -> Result<bool, String> {
+    let info = SecurityInfo::open(
+        path,
+        windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
+    )?;
+    if info.dacl.is_null() {
+        return Ok(true);
+    }
+    dacl_has_untrusted_ace(info.dacl, mask, trusted)
+}
+
+fn dacl_has_untrusted_ace(
+    dacl: *const windows_sys::Win32::Security::ACL,
+    mask: u32,
+    trusted: &[(Vec<u8>, usize)],
+) -> Result<bool, String> {
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, INHERIT_ONLY_ACE, SECURITY_MAX_SID_SIZE,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
+        ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_ALLOWED_COMPOUND_ACE_TYPE,
+        ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+    };
+
+    if dacl.is_null() {
+        // A NULL DACL grants full access to everyone; both callers already
+        // treat it as dangerous, so keep the raw helper equally fail-closed.
+        return Ok(true);
+    }
+    // SAFETY: dacl points to a valid ACL owned by SecurityInfo; all offsets are
+    // bounds-checked against AclSize before being read.
+    unsafe {
+        let acl_size = (*dacl).AclSize as usize;
+        let ace_count = (*dacl).AceCount as usize;
+        let mut offset = std::mem::size_of::<windows_sys::Win32::Security::ACL>();
+        for _ in 0..ace_count {
+            if offset + std::mem::size_of::<ACE_HEADER>() > acl_size {
+                return Err("malformed DACL: ACE header exceeds ACL".to_string());
+            }
+            let header = &*((dacl as *const u8).add(offset) as *const ACE_HEADER);
+            let size = header.AceSize as usize;
+            if size < 16 || offset + size > acl_size {
+                return Err("malformed DACL: invalid ACE size".to_string());
+            }
+            let ace_type = header.AceType as u32;
+            let inherit_only = (header.AceFlags as u32) & INHERIT_ONLY_ACE != 0;
+            let allowed_type = matches!(
+                ace_type,
+                ACCESS_ALLOWED_ACE_TYPE
+                    | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                    | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                    | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+                    | ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+            );
+            if allowed_type && !inherit_only {
+                if ace_type == ACCESS_ALLOWED_ACE_TYPE {
+                    let ace = &*((dacl as *const u8).add(offset) as *const ACCESS_ALLOWED_ACE);
+                    let sid = &ace.SidStart as *const u32 as *const u8;
+                    let sid_len = sid_len(sid);
+                    if sid_len < 8 || sid_len > size - 8 || sid_len > SECURITY_MAX_SID_SIZE as usize
+                    {
+                        return Err("malformed DACL: invalid ACE SID".to_string());
+                    }
+                    let sure = trusted.iter().any(|(buf, len)| {
+                        sid_len == *len && core::slice::from_raw_parts(sid, sid_len) == &buf[..*len]
+                    });
+                    if ace.Mask & mask != 0 && !sure {
+                        return Ok(true);
+                    }
+                } else {
+                    // Object/callback ACEs are unusual on Program Files; we
+                    // do not parse their optional GUIDs. Treat any modify right
+                    // as untrusted rather than silently skipping it.
+                    let ace_mask = *((dacl as *const u8).add(offset + 4) as *const u32);
+                    if ace_mask & mask != 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+            offset += size;
+        }
+    }
+    Ok(false)
+}
+
+/// Fail-closed check for paths that a SYSTEM task will execute.
+///
+/// The owner and every allow-ACE granting modify rights must be one of
+/// Administrators, SYSTEM, or TrustedInstaller. A query failure, malformed
+/// DACL, unresolved SID, or NULL DACL is an error/unsafe. This is stricter than
+/// the broad-group check used for config files: a DACL weakened for one
+/// standard user must not be accepted.
+pub(crate) fn has_untrusted_modify_ace(path: &std::path::Path) -> Result<bool, String> {
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE,
+    };
+
+    let trusted = trusted_sids()?;
+    let info = SecurityInfo::open(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
+    if info.owner.is_null() {
+        return Err(format!(
+            "security descriptor has no owner: {}",
+            path.display()
+        ));
+    }
+    let owner_len = sid_len(info.owner as *const u8);
+    if !(8..=SECURITY_MAX_SID_SIZE as usize).contains(&owner_len) {
+        return Err(format!("malformed owner SID for {}", path.display()));
+    }
+    // SAFETY: owner points into SecurityInfo's valid security descriptor and
+    // owner_len was bounded above.
+    let owner_bytes = unsafe { core::slice::from_raw_parts(info.owner as *const u8, owner_len) };
+    let owner_trusted = trusted
+        .iter()
+        .any(|(buf, len)| owner_len == *len && owner_bytes == &buf[..*len]);
+    if !owner_trusted {
+        return Ok(true);
+    }
+    if info.dacl.is_null() {
+        return Ok(true);
+    }
+    dacl_has_untrusted_ace(info.dacl, PRIVILEGED_MODIFY_MASK, &trusted)
 }
 
 /// Warns if the config file at `path` may be world-writable.
@@ -509,33 +711,27 @@ mod tests {
     }
 
     #[test]
-    fn broad_modify_watched_sids_all_resolve() {
-        use windows_sys::Win32::Security::{
-            WinAuthenticatedUserSid, WinBuiltinRemoteDesktopUsersSid, WinBuiltinUsersSid,
-            WinInteractiveSid, WinWorldSid,
-        };
-        let types = [
-            WinWorldSid,
-            WinBuiltinUsersSid,
-            WinAuthenticatedUserSid,
-            WinInteractiveSid,
-            WinBuiltinRemoteDesktopUsersSid,
-        ];
-        assert_eq!(well_known_sids(&types).len(), types.len());
+    fn trusted_modify_sids_all_resolve() {
+        let sids = trusted_sids().expect("trusted SIDs");
+        assert_eq!(sids.len(), 3);
+        assert!(
+            sids.iter()
+                .all(|(bytes, len)| bytes.len() >= *len && *len >= 8)
+        );
     }
 
     #[test]
-    fn broad_modify_check_fails_closed_for_missing_path() {
+    fn untrusted_modify_check_fails_closed_for_missing_path() {
         // A path the caller cannot inspect must never be reported as safe:
         // this check guards SYSTEM task registration.
         let dir = tempfile::tempdir().unwrap();
-        assert!(has_broad_modify_ace(&dir.path().join("missing")).is_err());
+        assert!(has_untrusted_modify_ace(&dir.path().join("missing")).is_err());
     }
 
     #[test]
-    fn broad_modify_detects_everyone_full_control() {
+    fn untrusted_modify_rejects_everyone_full_control() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("broad.toml");
+        let path = dir.path().join("untrusted.toml");
         std::fs::write(&path, "x = 1").unwrap();
         let grant = std::process::Command::new("icacls")
             .arg(&path)
@@ -546,8 +742,395 @@ mod tests {
             return;
         }
         assert!(
-            has_broad_modify_ace(&path).expect("ACL query"),
+            has_untrusted_modify_ace(&path).expect("ACL query"),
             "Everyone:F must be rejected before a SYSTEM task uses the path"
+        );
+    }
+
+    fn run_icacls(path: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    fn current_user_sid() -> Option<String> {
+        let out = std::process::Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .find(|part| part.starts_with("S-1-5-"))
+            .map(ToOwned::to_owned)
+    }
+
+    #[test]
+    fn untrusted_modify_rejects_specific_user_and_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("specific-user.toml");
+        std::fs::write(&path, "x = 1").unwrap();
+
+        // Remove inherited user ACEs, then grant only the trusted principals.
+        // The file is still owned by the test user, which must be rejected even
+        // when the DACL itself is clean.
+        if !run_icacls(&path, &["/inheritance:r"])
+            || !run_icacls(&path, &["/grant", "*S-1-5-18:F"])
+            || !run_icacls(&path, &["/grant", "*S-1-5-32-544:F"])
+        {
+            return;
+        }
+        let trusted = trusted_sids().expect("trusted SIDs");
+        assert!(
+            !acl_has_untrusted_ace(&path, PRIVILEGED_MODIFY_MASK, &trusted).expect("ACL query"),
+            "trusted-only DACL must not be flagged"
+        );
+        assert!(
+            has_untrusted_modify_ace(&path).expect("ACL query"),
+            "a standard user owner must be rejected"
+        );
+
+        let Some(sid) = current_user_sid() else {
+            return;
+        };
+        let grant = format!("*{sid}:W");
+        if !run_icacls(&path, &["/grant", grant.as_str()]) {
+            return;
+        }
+        assert!(
+            acl_has_untrusted_ace(&path, PRIVILEGED_MODIFY_MASK, &trusted).expect("ACL query"),
+            "a modify ACE for a specific user must be rejected"
+        );
+    }
+
+    #[test]
+    fn trusted_program_files_directory_is_accepted() {
+        // Exercises the directory path with CREATOR OWNER's inherit-only ACE,
+        // which must not be mistaken for a modify right on the directory.
+        let Some(root) = std::env::var_os("ProgramFiles") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(root);
+        if !path.exists() {
+            return;
+        }
+        assert!(
+            !has_untrusted_modify_ace(&path).expect("ACL query"),
+            "Program Files directory must be accepted"
+        );
+    }
+
+    #[test]
+    fn trusted_installed_app_acl_is_accepted_when_present() {
+        let Some(root) = std::env::var_os("ProgramFiles") else {
+            return;
+        };
+        let app_dir = std::path::PathBuf::from(root).join("Framework Crate");
+        let exe = app_dir.join("framework-crate.exe");
+        if !exe.exists() {
+            return;
+        }
+        for path in [&app_dir, &exe] {
+            assert!(
+                !has_untrusted_modify_ace(path).expect("ACL query"),
+                "installed app ACL must be accepted: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_system_binary_is_accepted() {
+        // Positive end-to-end check for the owner + DACL allowlist. Skip on
+        // non-standard layouts where the file is absent.
+        let path = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
+        if !path.exists() {
+            return;
+        }
+        assert!(
+            !has_untrusted_modify_ace(path).expect("ACL query"),
+            "TrustedInstaller-owned system binary must be accepted"
+        );
+    }
+
+    use windows_sys::Win32::Security::{ACL, INHERIT_ONLY_ACE};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_DATA, FILE_WRITE_DATA};
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
+        ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_ALLOWED_COMPOUND_ACE_TYPE,
+        ACCESS_ALLOWED_OBJECT_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SYSTEM_AUDIT_ACE_TYPE,
+    };
+
+    /// 8-byte aligned storage so raw ACL/ACE reads in the test are aligned.
+    struct RawAcl {
+        words: Vec<u64>,
+    }
+
+    impl RawAcl {
+        fn new(bytes: &[u8]) -> Self {
+            let words = bytes
+                .chunks(8)
+                .map(|chunk| {
+                    let mut word = [0u8; 8];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    u64::from_le_bytes(word)
+                })
+                .collect();
+            Self { words }
+        }
+
+        fn as_ptr(&self) -> *const ACL {
+            self.words.as_ptr().cast::<ACL>()
+        }
+    }
+
+    fn raw_acl(aces: &[u8], ace_count: u16, acl_size: u16) -> RawAcl {
+        const ACL_HEADER_SIZE: usize = std::mem::size_of::<ACL>();
+        let mut bytes = Vec::with_capacity(ACL_HEADER_SIZE + aces.len());
+        bytes.push(2); // ACL_REVISION
+        bytes.push(0); // Sbz1
+        bytes.extend_from_slice(&acl_size.to_le_bytes());
+        bytes.extend_from_slice(&ace_count.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // Sbz2
+        bytes.extend_from_slice(aces);
+        RawAcl::new(&bytes)
+    }
+
+    fn build_acl(aces: &[Vec<u8>]) -> RawAcl {
+        let acl_size = std::mem::size_of::<ACL>() + aces.iter().map(Vec::len).sum::<usize>();
+        let mut body = Vec::new();
+        for ace in aces {
+            body.extend_from_slice(ace);
+        }
+        raw_acl(&body, aces.len() as u16, acl_size as u16)
+    }
+
+    fn simple_ace(ace_type: u32, ace_flags: u8, mask: u32, sid: &[u8]) -> Vec<u8> {
+        let size = 8 + sid.len();
+        let mut ace = Vec::with_capacity(size);
+        ace.push(ace_type as u8);
+        ace.push(ace_flags);
+        ace.extend_from_slice(&(size as u16).to_le_bytes());
+        ace.extend_from_slice(&mask.to_le_bytes());
+        ace.extend_from_slice(sid);
+        ace
+    }
+
+    fn object_ace(ace_type: u32, ace_flags: u8, mask: u32, sid: &[u8]) -> Vec<u8> {
+        // Header + Mask + Flags + ObjectType GUID + InheritedObjectType GUID + SID.
+        let size = 8 + 4 + 16 + 16 + sid.len();
+        let mut ace = Vec::with_capacity(size);
+        ace.push(ace_type as u8);
+        ace.push(ace_flags);
+        ace.extend_from_slice(&(size as u16).to_le_bytes());
+        ace.extend_from_slice(&mask.to_le_bytes());
+        ace.extend_from_slice(&3u32.to_le_bytes()); // both optional GUIDs present
+        ace.extend_from_slice(&[0u8; 16]);
+        ace.extend_from_slice(&[0u8; 16]);
+        ace.extend_from_slice(sid);
+        ace
+    }
+
+    fn test_trusted_and_untrusted_sids() -> (Vec<(Vec<u8>, usize)>, Vec<u8>) {
+        let trusted = trusted_sids().expect("trusted SIDs");
+        let (everyone, _) = sid_from_string("S-1-1-0").expect("Everyone SID");
+        (trusted, everyone)
+    }
+
+    #[test]
+    fn raw_dacl_flags_untrusted_allow_aces_with_modify_mask() {
+        let (trusted, everyone) = test_trusted_and_untrusted_sids();
+        let trusted_first = simple_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            0,
+            PRIVILEGED_MODIFY_MASK,
+            &trusted[0].0,
+        );
+        let untrusted_second = simple_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            0,
+            PRIVILEGED_MODIFY_MASK,
+            &everyone,
+        );
+        let acl = build_acl(&[trusted_first, untrusted_second]);
+        assert!(
+            dacl_has_untrusted_ace(acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("valid DACL"),
+            "walk must reach an untrusted allow ACE after a trusted one"
+        );
+
+        let single_right = build_acl(&[simple_ace(ACCESS_ALLOWED_ACE_TYPE, 0, DELETE, &everyone)]);
+        assert!(
+            dacl_has_untrusted_ace(single_right.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("valid DACL"),
+            "any modify bit (DELETE) must trip the mask"
+        );
+
+        let read_only = build_acl(&[simple_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            0,
+            FILE_READ_DATA,
+            &everyone,
+        )]);
+        assert!(
+            !dacl_has_untrusted_ace(read_only.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("valid DACL"),
+            "non-modify rights must not be flagged"
+        );
+
+        let inherit_only = build_acl(&[simple_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            INHERIT_ONLY_ACE as u8,
+            PRIVILEGED_MODIFY_MASK,
+            &everyone,
+        )]);
+        assert!(
+            !dacl_has_untrusted_ace(inherit_only.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("valid DACL"),
+            "inherit-only ACEs do not grant access on the object itself"
+        );
+    }
+
+    #[test]
+    fn raw_dacl_flags_object_callback_and_compound_modify_aces() {
+        let (trusted, everyone) = test_trusted_and_untrusted_sids();
+        let cases = [
+            (ACCESS_ALLOWED_OBJECT_ACE_TYPE, true),
+            (ACCESS_ALLOWED_CALLBACK_ACE_TYPE, false),
+            (ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, true),
+            (ACCESS_ALLOWED_COMPOUND_ACE_TYPE, false),
+        ];
+        for (ace_type, has_object_guids) in cases {
+            let build = |flags: u8, mask: u32| {
+                if has_object_guids {
+                    object_ace(ace_type, flags, mask, &everyone)
+                } else {
+                    simple_ace(ace_type, flags, mask, &everyone)
+                }
+            };
+            let modify = build_acl(&[build(0, FILE_WRITE_DATA)]);
+            assert!(
+                dacl_has_untrusted_ace(modify.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                    .expect("valid DACL"),
+                "ACE type {} with modify rights must be untrusted",
+                ace_type
+            );
+            let benign = build_acl(&[build(0, FILE_READ_DATA)]);
+            assert!(
+                !dacl_has_untrusted_ace(benign.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                    .expect("valid DACL"),
+                "ACE type {} without modify rights must not be flagged",
+                ace_type
+            );
+            let inherit_only = build_acl(&[build(INHERIT_ONLY_ACE as u8, FILE_WRITE_DATA)]);
+            assert!(
+                !dacl_has_untrusted_ace(inherit_only.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                    .expect("valid DACL"),
+                "inherit-only ACE type {} must be ignored",
+                ace_type
+            );
+        }
+    }
+
+    #[test]
+    fn raw_dacl_accepts_trusted_allow_aces_and_ignores_benign_entries() {
+        let (trusted, everyone) = test_trusted_and_untrusted_sids();
+        let mut aces: Vec<Vec<u8>> = trusted
+            .iter()
+            .map(|(sid, _)| simple_ace(ACCESS_ALLOWED_ACE_TYPE, 0, PRIVILEGED_MODIFY_MASK, sid))
+            .collect();
+        aces.push(simple_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            INHERIT_ONLY_ACE as u8,
+            PRIVILEGED_MODIFY_MASK,
+            &everyone,
+        ));
+        aces.push(object_ace(
+            ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+            INHERIT_ONLY_ACE as u8,
+            PRIVILEGED_MODIFY_MASK,
+            &everyone,
+        ));
+        aces.push(simple_ace(
+            ACCESS_DENIED_ACE_TYPE,
+            0,
+            PRIVILEGED_MODIFY_MASK,
+            &everyone,
+        ));
+        aces.push(simple_ace(
+            SYSTEM_AUDIT_ACE_TYPE,
+            0,
+            PRIVILEGED_MODIFY_MASK,
+            &everyone,
+        ));
+        let acl = build_acl(&aces);
+        assert!(
+            !dacl_has_untrusted_ace(acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("valid DACL"),
+            "trusted allow ACEs with benign inherit-only/deny/audit entries must pass"
+        );
+
+        let empty = build_acl(&[]);
+        assert!(
+            !dacl_has_untrusted_ace(empty.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("valid DACL"),
+            "an empty (non-NULL) DACL grants no rights"
+        );
+    }
+
+    #[test]
+    fn raw_dacl_null_dacl_is_untrusted() {
+        let (trusted, _) = test_trusted_and_untrusted_sids();
+        assert!(
+            dacl_has_untrusted_ace(std::ptr::null(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .expect("NULL DACL is dangerous, not malformed"),
+            "NULL DACL grants full access to everyone"
+        );
+    }
+
+    #[test]
+    fn raw_dacl_rejects_malformed_headers_sizes_and_sids() {
+        let (trusted, _) = test_trusted_and_untrusted_sids();
+        // ACE header extends past AclSize (only the ACL header is present).
+        let truncated = raw_acl(&[], 1, 8);
+        assert!(
+            dacl_has_untrusted_ace(truncated.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted).is_err()
+        );
+
+        // ACE size below the minimum header + mask + minimal SID (16 bytes).
+        let mut too_small = vec![ACCESS_ALLOWED_ACE_TYPE as u8, 0];
+        too_small.extend_from_slice(&8u16.to_le_bytes());
+        too_small.extend_from_slice(&[0u8; 4]);
+        let too_small_acl = raw_acl(&too_small, 1, (8 + too_small.len()) as u16);
+        assert!(
+            dacl_has_untrusted_ace(too_small_acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .is_err()
+        );
+
+        // ACE claims 24 bytes but AclSize leaves only 8 bytes after the ACL header.
+        let mut oversized = vec![ACCESS_ALLOWED_ACE_TYPE as u8, 0];
+        oversized.extend_from_slice(&24u16.to_le_bytes());
+        oversized.extend_from_slice(&PRIVILEGED_MODIFY_MASK.to_le_bytes());
+        let oversized_acl = raw_acl(&oversized, 1, (8 + oversized.len()) as u16);
+        assert!(
+            dacl_has_untrusted_ace(oversized_acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                .is_err()
+        );
+
+        // SID claims 4 sub-authorities inside an ACE too small to hold them.
+        let bad_sid = [1u8, 4, 0, 0, 0, 0, 0, 1];
+        let bad_sid_acl = build_acl(&[simple_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            0,
+            PRIVILEGED_MODIFY_MASK,
+            &bad_sid,
+        )]);
+        assert!(
+            dacl_has_untrusted_ace(bad_sid_acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted).is_err()
         );
     }
 }

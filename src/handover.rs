@@ -179,10 +179,10 @@ impl Trace {
                     return Self { path: None };
                 }
             }
-            match crate::config::has_broad_modify_ace(&path) {
+            match crate::config::has_untrusted_modify_ace(&path) {
                 Ok(true) => {
                     eprintln!(
-                        "handover: {} is writable by a broad group; trace disabled",
+                        "handover: {} has a modify ACE for an untrusted principal; trace disabled",
                         path.display()
                     );
                     return Self { path: None };

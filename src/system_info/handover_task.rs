@@ -99,7 +99,7 @@ fn unprotected_handover_allowed() -> bool {
 /// A SYSTEM task that runs a user-writable binary is a privilege escalation:
 /// the user swaps the exe and gets SYSTEM at the next sign-out. Requiring a
 /// canonical path under Program Files removes the attack, and the fail-closed
-/// broad-group ACL check catches installs whose folder ACLs were loosened.
+/// owner/modify-ACE allowlist catches installs whose folder ACLs were loosened.
 ///
 /// Returns the canonical path on success so the caller registers the same
 /// object it just validated, never the original alias/junction path.
