@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: FrameworkCrate.FrameworkCrate
+PackageVersion: __VERSION__
+MinimumOSVersion: 10.0.0.0
+InstallerType: inno
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ElevationRequirement: elevationRequired
+InstallationMetadata:
+  DefaultInstallLocation: '%ProgramFiles%\Framework Crate'
+  Files:
+    - RelativeFilePath: framework-crate.exe
+      FileType: launch
+      InvocationParameter: --version
+      DisplayName: Framework Crate
+Installers:
+  - Architecture: x64
+    InstallerUrl: __ASSET_URL__
+    InstallerSha256: __SHA256__
+    ProductCode: "{C7165D6D-ADB1-4252-8A0C-67732FBAB266}_is1"
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+    AppsAndFeaturesEntries:
+      - DisplayName: Framework Crate
+        Publisher: Framework Crate
+        DisplayVersion: __VERSION__
+        ProductCode: "{C7165D6D-ADB1-4252-8A0C-67732FBAB266}_is1"
+ManifestType: installer
+ManifestVersion: 1.28.0

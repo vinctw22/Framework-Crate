@@ -105,6 +105,12 @@ jobs:
       contents: write
       actions: read # download-artifact
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      setup_url: ${{ steps.meta.outputs.setup_url }}
+      setup_sha256: ${{ steps.meta.outputs.setup_sha256 }}
+      setup_size: ${{ steps.meta.outputs.setup_size }}
+      release_url: ${{ steps.meta.outputs.release_url }}
 
     steps:
       - name: Checkout repository
@@ -252,10 +258,80 @@ jobs:
             Result := Path[Length(Root) + 1] = '\';
           end;
 
+          const
+            // Runs from an elevated uninstaller before it executes anything from the
+            // app directory. The check is inline so no user-writable script can be
+            // swapped in. Exit codes: 0 trusted, 3 reparse point, 4 untrusted owner,
+            // 5 untrusted modify ACE, 6 path escape, 7 null, absent or empty DACL.
+            // Any launch or parse failure is treated as untrusted.
+            //
+            // A null, absent or empty DACL has nothing to inspect and must not read as
+            // trusted. Get-Acl leaves the D: part out of the SDDL for a null or absent
+            // DACL and shows no ACE for an empty one, so all three fail the DACL test.
+            AclCheckScript =
+              '$ErrorActionPreference=''Stop'';' +
+              '$allowed=@(''S-1-5-32-544'',''S-1-5-18'',''S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'');' +
+              '$mask=0x500D0156;' +
+              'function Check($p){' +
+              '  $i=Get-Item -LiteralPath $p -Force;' +
+              '  if(($i.Attributes -band [IO.FileAttributes]::ReparsePoint)-ne 0){exit 3};' +
+              '  $acl=Get-Acl -LiteralPath $p;' +
+              '  if($acl.Sddl -notmatch ''D:[A-Z]*\(''){exit 7};' +
+              '  $owner=(New-Object Security.Principal.NTAccount($acl.Owner)).Translate([Security.Principal.SecurityIdentifier]).Value;' +
+              '  if($allowed -notcontains $owner){exit 4};' +
+              '  foreach($ace in $acl.Access){' +
+              '    if($ace.AccessControlType -ne ''Allow''){continue};' +
+              '    if(($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)-ne 0){continue};' +
+              '    if(([int]$ace.FileSystemRights -band $mask)-ne 0){' +
+              '      $sid=$ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value;' +
+              '      if($allowed -notcontains $sid){exit 5}' +
+              '    }' +
+              '  }' +
+              '};' +
+              'Check $env:FC_APPEXE;' +
+              '$dir=$env:FC_APPDIR;' +
+              'while($true){' +
+              '  Check $dir;' +
+              '  if($dir -ieq $env:FC_APPROOT){break};' +
+              '  $parent=Split-Path -Parent $dir;' +
+              '  if(-not $parent -or $parent -eq $dir){exit 6};' +
+              '  $dir=$parent' +
+              '};' +
+              'exit 0' +
+              '';
+
           function AppDirIsTrusted: Boolean;
+          var
+            AppDir, Exe, Root, Params, Cmd, PowerShell: String;
+            ResultCode: Integer;
           begin
-            Result := PathIsUnderAutopf(ExpandConstant('{app}')) and
-                      FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
+            Result := False;
+            AppDir := ExpandConstant('{app}');
+            Root := ExpandConstant('{autopf}');
+            Exe := AppDir + '\{#MyAppExeName}';
+            if not PathIsUnderAutopf(AppDir) then
+              Exit;
+            if not FileExists(Exe) then
+              Exit;
+
+            // Program Files ACLs are normally owned by Administrators/TrustedInstaller
+            // with modify access only for those principals. Reject a redirected path or
+            // a DACL weakened for a specific user before the elevated uninstaller runs
+            // --uninstall-cleanup/--remove-tasks from the app directory.
+            Cmd := ExpandConstant('{sys}\cmd.exe');
+            PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+            Params := '/D /C set "FC_APPDIR=' + AppDir + '" && set "FC_APPEXE=' + Exe +
+                      '" && set "FC_APPROOT=' + Root + '" && "' + PowerShell +
+                      '" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& {' +
+                      AclCheckScript + '}"';
+            if not Exec(Cmd, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+            begin
+              Log('AppDirIsTrusted: cannot run the ACL check');
+              Exit;
+            end;
+            if ResultCode <> 0 then
+              Log('AppDirIsTrusted: rejected by the ACL check (code ' + IntToStr(ResultCode) + ')');
+            Result := (ResultCode = 0);
           end;
 
           procedure CurStepChanged(CurStep: TSetupStep);
@@ -266,6 +342,7 @@ jobs:
                 RaiseException('Framework Crate must be installed under Program Files. Uninstall the existing copy and reinstall from the installer.');
             end;
           end;
+
           [UninstallDelete]
           ; Machine-wide artifacts only; the per-user config under %APPDATA%
           ; (including config.toml and bios_defaults.toml) is preserved.
@@ -298,7 +375,8 @@ jobs:
           }
           Get-FileHash -LiteralPath $setup -Algorithm SHA256
 
-      - name: Generate winget manifest
+      - name: Generate winget manifest and release metadata
+        id: meta
         shell: pwsh
         run: |
           $setup = Get-ChildItem dist\FrameworkCrate-Setup-*.exe |
@@ -375,6 +453,12 @@ jobs:
           $manifest = $manifest.Replace('__RELEASE_URL__', $releaseUrl)
           Set-Content -Path dist\FrameworkCrate.FrameworkCrate.yaml -Value $manifest -Encoding utf8
           Get-Content dist\FrameworkCrate.FrameworkCrate.yaml
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_url=$assetUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_sha256=$setupHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_size=$($setup.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_url=$releaseUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Validate winget manifest
         shell: pwsh
@@ -525,3 +609,169 @@ jobs:
           body_path: release_notes.md
           generate_release_notes: false
           make_latest: true
+
+  # Open or update the winget-pkgs PR after a successful release. Requires
+  # the WINGET_TOKEN secret (classic PAT, public_repo, owned by vinctw22).
+  # The job is a no-op until FrameworkCrate exists in winget-pkgs (i.e. the
+  # first package PR has been merged).
+  winget:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check winget token
+        id: token
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ($env:WINGET_TOKEN) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Output "WINGET_TOKEN is not configured; skipping winget submission."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Render winget manifest
+        if: steps.token.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SETUP_URL: ${{ needs.release.outputs.setup_url }}
+          SETUP_SHA256: ${{ needs.release.outputs.setup_sha256 }}
+          SETUP_SIZE: ${{ needs.release.outputs.setup_size }}
+          RELEASE_URL: ${{ needs.release.outputs.release_url }}
+        run: |
+          $out = "winget-manifest"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $replacements = @{
+            "__VERSION__" = $env:VERSION
+            "__ASSET_URL__" = $env:SETUP_URL
+            "__SHA256__" = $env:SETUP_SHA256
+            "__SETUP_SIZE__" = $env:SETUP_SIZE
+            "__RELEASE_URL__" = $env:RELEASE_URL
+          }
+          function Render([string]$source, [string]$target) {
+            $text = Get-Content -LiteralPath $source -Raw
+            foreach ($key in $replacements.Keys) {
+              $text = $text.Replace($key, $replacements[$key])
+            }
+            [IO.File]::WriteAllText($target, $text, [Text.UTF8Encoding]::new($false))
+          }
+          Render ".github\winget\version.yaml" "$out\FrameworkCrate.FrameworkCrate.yaml"
+          Render ".github\winget\locale.en-US.yaml" "$out\FrameworkCrate.FrameworkCrate.locale.en-US.yaml"
+          Render ".github\winget\installer.yaml" "$out\FrameworkCrate.FrameworkCrate.installer.yaml"
+          Render ".github\winget\pr-body.md" "winget-pr.md"
+          Get-ChildItem $out | Select-Object Name, Length
+
+      - name: Validate winget manifest
+        if: steps.token.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          winget --version
+          winget validate --manifest winget-manifest
+          if ($LASTEXITCODE -ne 0) { throw "winget validate failed" }
+
+      - name: Test winget install
+        if: steps.token.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE -ne 0) { throw "winget settings failed" }
+          winget install --manifest winget-manifest --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "winget install failed" }
+          $exe = "C:\Program Files\Framework Crate\framework-crate.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "installed executable missing: $exe" }
+          $probe = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($probe.ExitCode -ne 0) { throw "installed --version failed with exit code $($probe.ExitCode)" }
+
+      # The branch lives in vinctw22/winget-pkgs; the PR targets
+      # microsoft/winget-pkgs:master.
+      - name: Open winget PR
+        if: steps.token.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          if (-not $env:WINGET_TOKEN) {
+            throw "WINGET_TOKEN secret is not configured"
+          }
+          $env:GH_TOKEN = $env:WINGET_TOKEN
+          gh auth setup-git
+          if ($LASTEXITCODE -ne 0) { throw "gh auth setup-git failed" }
+          gh api user *> $null
+          if ($LASTEXITCODE -ne 0) { throw "WINGET_TOKEN cannot authenticate to GitHub" }
+
+          # Only a real 404 means the package/version is absent. A 403 from
+          # rate limiting, an expired token, or a network error must fail the
+          # job instead of silently looking like "not published yet".
+          function Get-GitHubApiStatus([string]$Path) {
+            $first = gh api $Path --include 2>$null | Select-Object -First 1
+            if ($first -match '^HTTP/\S+\s+(\d{3})') { return [int]$Matches[1] }
+            return 0
+          }
+
+          $packageStatus = Get-GitHubApiStatus "repos/microsoft/winget-pkgs/contents/manifests/f/FrameworkCrate/FrameworkCrate"
+          if ($packageStatus -eq 404) {
+            Write-Output "FrameworkCrate is not in winget-pkgs yet; skipping PR."
+            exit 0
+          }
+          if ($packageStatus -ne 200) {
+            throw "winget-pkgs package lookup failed (HTTP $packageStatus)"
+          }
+
+          $versionStatus = Get-GitHubApiStatus "repos/microsoft/winget-pkgs/contents/manifests/f/FrameworkCrate/FrameworkCrate/$env:VERSION"
+          if ($versionStatus -eq 200) {
+            Write-Output "Version $env:VERSION already exists in winget-pkgs; skipping PR."
+            exit 0
+          }
+          if ($versionStatus -ne 404) {
+            throw "winget-pkgs version lookup failed (HTTP $versionStatus)"
+          }
+
+          $open = gh pr list --repo microsoft/winget-pkgs --state open --search "FrameworkCrate.FrameworkCrate" --json number --jq '.[0].number'
+          if ($LASTEXITCODE -ne 0) { throw "failed to list open winget PRs" }
+          if ($open) {
+            Write-Output "Another open winget PR exists (#$open); skipping PR."
+            exit 0
+          }
+
+          gh repo clone vinctw22/winget-pkgs winget-pkgs -- --depth 1 --filter=blob:none --sparse
+          if ($LASTEXITCODE -ne 0) { throw "failed to clone the winget-pkgs fork" }
+          git -C winget-pkgs sparse-checkout set manifests/f/FrameworkCrate
+          if ($LASTEXITCODE -ne 0) { throw "failed to configure sparse checkout" }
+          git -C winget-pkgs remote get-url upstream *> $null
+          if ($LASTEXITCODE -ne 0) {
+            git -C winget-pkgs remote add upstream https://github.com/microsoft/winget-pkgs.git
+            if ($LASTEXITCODE -ne 0) { throw "failed to add the upstream remote" }
+          }
+          git -C winget-pkgs fetch --depth 1 upstream master
+          if ($LASTEXITCODE -ne 0) { throw "failed to fetch winget-pkgs master" }
+          git -C winget-pkgs switch -c "framework-crate-$env:VERSION" FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "failed to create the winget branch" }
+
+          $target = "winget-pkgs\manifests\f\FrameworkCrate\FrameworkCrate\$env:VERSION"
+          New-Item -ItemType Directory -Path $target -Force -ErrorAction Stop | Out-Null
+          Copy-Item "winget-manifest\*" $target -Force -ErrorAction Stop
+          git -C winget-pkgs add "manifests/f/FrameworkCrate/FrameworkCrate/$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "failed to stage the winget manifest" }
+          git -C winget-pkgs -c user.name=vinctw22 -c user.email=9475656+vinctw22@users.noreply.github.com commit -m "New version: FrameworkCrate.FrameworkCrate version $env:VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "failed to commit the winget manifest" }
+          git -C winget-pkgs push --force origin "HEAD:framework-crate-$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "failed to push the winget branch" }
+
+          $existing = gh pr list --repo microsoft/winget-pkgs --head "vinctw22:framework-crate-$env:VERSION" --state open --json number --jq '.[0].number'
+          if ($LASTEXITCODE -ne 0) { throw "failed to look up the winget PR" }
+          if ($existing) {
+            Write-Output "Open PR #$existing updated."
+          } else {
+            gh pr create --repo microsoft/winget-pkgs --base master --head "vinctw22:framework-crate-$env:VERSION" --title "New version: FrameworkCrate.FrameworkCrate version $env:VERSION" --body-file winget-pr.md
+            if ($LASTEXITCODE -ne 0) { throw "failed to create the winget PR" }
+          }
