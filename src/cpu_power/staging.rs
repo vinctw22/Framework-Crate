@@ -120,6 +120,17 @@ impl Drop for StagingDir {
 /// opened object really is a plain directory, and pins it with DELETE access so
 /// another process cannot rename or replace it while the handle is alive.
 pub(super) fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
+    open_plain_dir_with_access(path, FILE_READ_ATTRIBUTES | DELETE)
+}
+
+/// Read-only companion used to re-check that a path still resolves to the
+/// pinned directory. It must not request DELETE: the pin handle deliberately
+/// withholds FILE_SHARE_DELETE.
+pub(super) fn open_plain_dir_read(path: &Path) -> Result<(File, u32, u64), String> {
+    open_plain_dir_with_access(path, FILE_READ_ATTRIBUTES)
+}
+
+fn open_plain_dir_with_access(path: &Path, access: u32) -> Result<(File, u32, u64), String> {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -128,7 +139,7 @@ pub(super) fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_READ_ATTRIBUTES | DELETE,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,

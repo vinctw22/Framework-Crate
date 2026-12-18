@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-use super::staging::{StagingDir, file_identity, lock_zip, open_plain_dir};
+use super::staging::{StagingDir, file_identity, lock_zip, open_plain_dir, open_plain_dir_read};
 
 const MODULES_DIR_NAME: &str = "modules";
 /// Marker file recording which upstream tag the local bins came from.
@@ -236,6 +236,7 @@ pub(super) struct ModulesDir {
     path: PathBuf,
     parent: PathBuf,
     root: Option<PathBuf>,
+    outer: Option<PathBuf>,
     handle: std::fs::File,
     volume_serial: u32,
     file_index: u64,
@@ -245,6 +246,9 @@ pub(super) struct ModulesDir {
     root_handle: Option<std::fs::File>,
     root_volume_serial: u32,
     root_file_index: u64,
+    outer_handle: Option<std::fs::File>,
+    outer_volume_serial: u32,
+    outer_file_index: u64,
 }
 
 impl ModulesDir {
@@ -260,6 +264,10 @@ impl ModulesDir {
             .ok_or_else(|| "modules directory has no parent".to_string())?
             .to_path_buf();
         let root = parent.parent().map(Path::to_path_buf);
+        let outer = root
+            .as_ref()
+            .and_then(|root| root.parent())
+            .map(Path::to_path_buf);
         let (parent_handle, parent_volume_serial, parent_file_index) = open_plain_dir(&parent)?;
         let (handle, volume_serial, file_index) = open_plain_dir(&path)?;
         // Pin one more level (`%APPDATA%`) when it is a normal directory;
@@ -277,10 +285,25 @@ impl ModulesDir {
             },
             None => (None, 0, 0),
         };
+        // And one level above that (`%LOCALAPPDATA%`'s parent, normally
+        // `AppData`) to block a higher ancestor rename on standard profiles.
+        let (outer_handle, outer_volume_serial, outer_file_index) = match outer.as_deref() {
+            Some(outer) => match open_plain_dir(outer) {
+                Ok((handle, volume_serial, file_index)) => {
+                    (Some(handle), volume_serial, file_index)
+                }
+                Err(e) => {
+                    tracing::debug!("cannot pin modules outer dir {}: {e}", outer.display());
+                    (None, 0, 0)
+                }
+            },
+            None => (None, 0, 0),
+        };
         Ok(Self {
             path,
             parent,
             root,
+            outer,
             handle,
             volume_serial,
             file_index,
@@ -290,6 +313,9 @@ impl ModulesDir {
             root_handle,
             root_volume_serial,
             root_file_index,
+            outer_handle,
+            outer_volume_serial,
+            outer_file_index,
         })
     }
 
@@ -297,34 +323,52 @@ impl ModulesDir {
         &self.path
     }
 
-    /// Re-checks the pinned directory handles. The DELETE access held by
+    /// Re-checks the pinned directory handles and that each path still
+    /// resolves to the same object. The DELETE access held by
     /// `open_plain_dir` plus the no-delete share mode blocks replacement of
-    /// each pinned directory; the handle identities then stay stable.
+    /// the pinned directories; the read-only re-open catches a higher
+    /// ancestor rename that is outside those pins.
     fn verify_same(&self) -> Result<(), String> {
-        for (handle, path, volume, index) in [
-            (
-                &self.handle,
-                &self.path,
-                self.volume_serial,
-                self.file_index,
-            ),
-            (
-                &self.parent_handle,
-                &self.parent,
-                self.parent_volume_serial,
-                self.parent_file_index,
-            ),
-        ] {
-            let (current_volume, current_index) = file_identity(handle)?;
-            if current_volume != volume || current_index != index {
-                return Err(format!("directory identity changed: {}", path.display()));
-            }
-        }
+        Self::verify_pinned(
+            &self.path,
+            &self.handle,
+            self.volume_serial,
+            self.file_index,
+        )?;
+        Self::verify_pinned(
+            &self.parent,
+            &self.parent_handle,
+            self.parent_volume_serial,
+            self.parent_file_index,
+        )?;
         if let (Some(root), Some(handle)) = (&self.root, &self.root_handle) {
-            let (current_volume, current_index) = file_identity(handle)?;
-            if current_volume != self.root_volume_serial || current_index != self.root_file_index {
-                return Err(format!("directory identity changed: {}", root.display()));
-            }
+            Self::verify_pinned(root, handle, self.root_volume_serial, self.root_file_index)?;
+        }
+        if let (Some(outer), Some(handle)) = (&self.outer, &self.outer_handle) {
+            Self::verify_pinned(
+                outer,
+                handle,
+                self.outer_volume_serial,
+                self.outer_file_index,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify_pinned(
+        path: &Path,
+        handle: &std::fs::File,
+        volume_serial: u32,
+        file_index: u64,
+    ) -> Result<(), String> {
+        let (current_volume, current_index) = file_identity(handle)?;
+        if current_volume != volume_serial || current_index != file_index {
+            return Err(format!("directory identity changed: {}", path.display()));
+        }
+        let (path_handle, current_volume, current_index) = open_plain_dir_read(path)?;
+        drop(path_handle);
+        if current_volume != volume_serial || current_index != file_index {
+            return Err(format!("directory was replaced: {}", path.display()));
         }
         Ok(())
     }
@@ -1441,6 +1485,10 @@ mod tests {
             std::fs::rename(&appdata, base.path().join("renamed-appdata")).is_err(),
             "root pin must block rename"
         );
+        assert!(
+            std::fs::rename(base.path(), base.path().with_file_name("renamed-base")).is_err(),
+            "outer pin must block rename"
+        );
         drop(dir);
     }
 
@@ -1471,6 +1519,57 @@ mod tests {
         dir.verify_same().unwrap();
         drop(dir);
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn verify_pinned_detects_replaced_path() {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("target");
+        let moved = base.path().join("target-old");
+        std::fs::create_dir(&target).unwrap();
+
+        // A production pin withholds FILE_SHARE_DELETE, which also blocks
+        // renames of any ancestor. This test allows the rename so the
+        // read-only path check in `verify_pinned` can be exercised.
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS
+                    | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            handle,
+            windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+            "open test directory"
+        );
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        let (volume, index) = file_identity(&file).unwrap();
+
+        std::fs::rename(&target, &moved).unwrap();
+        std::fs::create_dir(&target).unwrap();
+
+        let err = ModulesDir::verify_pinned(&target, &file, volume, index).unwrap_err();
+        assert!(
+            err.contains("directory was replaced"),
+            "read-only path check must detect a replaced directory: {err}"
+        );
     }
 
     #[test]
