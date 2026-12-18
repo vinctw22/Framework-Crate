@@ -27,39 +27,9 @@ pub(super) async fn run(ctx: &mut FanCtx<'_>) -> Flow {
         *ctx.manual_per_fan_ramp = None;
         ctx.last_duty_write_ms = 0;
     }
-    // Hot floor: at 95C+ (non-battery max) Manual duty is lifted to at
-    // least 90%, because open-loop fixed duty has no feedback to save it.
-    // Below 95C the user's duty is fully honored. The floor is evaluated
-    // fresh every round from live readings and never persisted, so duty
-    // eases back (rate-limited) as soon as temperature drops. Battery
-    // sensors stay excluded so charging heat can't trip it.
-    // Checked before the stale path so fresh-hot still trips; when readings
-    // go stale the handover below takes over instead.
-    let hot_floor: Option<u32> = {
-        if shutdown_requested(ctx.state) {
-            return Flow::Stop;
-        }
-        let thermal = crate::util::read_lock(&ctx.state.thermal.data);
-        thermal
-            .as_ref()
-            .as_ref()
-            .and_then(|info| {
-                info.temps
-                    .iter()
-                    .filter(|(n, _)| !crate::types::is_battery_sensor(n))
-                    .map(|(_, t)| *t)
-                    .max()
-            })
-            .filter(|max_temp| *max_temp >= HOT_FLOOR_TEMP_C)
-            .map(|max_temp| {
-                tracing::debug!(
-                    "Manual mode: {}C (non-battery max), flooring duty at {}%",
-                    max_temp,
-                    HOT_FLOOR_DUTY_PCT
-                );
-                HOT_FLOOR_DUTY_PCT
-            })
-    };
+    if shutdown_requested(ctx.state) {
+        return Flow::Stop;
+    }
     // Same stale-thermal handover as Curve: driving blind on dead readings
     // risks holding a low duty into rising heat, so hand back to firmware.
     let last_ok = ctx.state.thermal.last_success_ms.load(Ordering::Acquire);
@@ -75,6 +45,49 @@ pub(super) async fn run(ctx: &mut FanCtx<'_>) -> Flow {
             .handover_to_firmware("manual-stale-handover", &reason)
             .await;
     }
+    // Snapshot the thermal sample and drop the lock before any EC await
+    // below: holding it blocks the thermal writer. ThermalData clones cheap
+    // (temps is already an Arc).
+    let thermal = read_lock(&ctx.state.thermal.data).as_ref().clone();
+    // Fail-safe: Manual is open-loop, so with no usable non-battery
+    // temperature (missing sample, empty temps, or battery-only readings)
+    // there is nothing safe to drive from. Hand back to firmware like Curve;
+    // battery sensors stay excluded so charging heat cannot trip the guard
+    // or the hot floor below.
+    let non_battery_max = thermal.as_ref().and_then(|info| {
+        info.temps
+            .iter()
+            .filter(|(name, _)| !crate::types::is_battery_sensor(name))
+            .map(|(_, temp)| *temp)
+            .max()
+    });
+    let Some(non_battery_max) = non_battery_max else {
+        let reason = match thermal.as_ref() {
+            None => "Manual mode: no thermal sample, handed fan control to firmware",
+            Some(info) if info.temps.is_empty() => {
+                "Manual mode: EC temps read failed, handed fan control to firmware"
+            }
+            Some(_) => {
+                "Manual mode: no non-battery temperature available, handed fan control to firmware"
+            }
+        };
+        return ctx
+            .handover_to_firmware("manual-invalid-temp-handover", reason)
+            .await;
+    };
+    // Hot floor: at 95C+ (non-battery max) Manual duty is lifted to at
+    // least 90%, because open-loop fixed duty has no feedback to save it.
+    // Below 95C the user's duty is fully honored. The floor is evaluated
+    // fresh every round from live readings and never persisted, so duty
+    // eases back (rate-limited) as soon as temperature drops.
+    let hot_floor: Option<u32> = (non_battery_max >= HOT_FLOOR_TEMP_C).then(|| {
+        tracing::debug!(
+            "Manual mode: {}C (non-battery max), flooring duty at {}%",
+            non_battery_max,
+            HOT_FLOOR_DUTY_PCT
+        );
+        HOT_FLOOR_DUTY_PCT
+    });
     let unified = ctx.state.fan.unified_duty.load(Ordering::Acquire);
     if unified {
         if let Some(target) = ctx.manual_duty {
@@ -287,12 +300,27 @@ mod tests {
     use crate::app::AppState;
     use crate::background_task::{FanCtx, Flow};
     use crate::cli::EcHw;
+    use crate::cli::ec_wrapper::ThermalData;
     use crate::cli::ec_wrapper::tests::MockEc;
     use crate::fan_control::CurveStepper;
     use crate::types::FanControlMode;
     use crate::util::with_write_lock;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+
+    fn store_thermal(state: &AppState, temps: &[(&str, i32)]) {
+        let temps: BTreeMap<String, i32> = temps
+            .iter()
+            .map(|(name, temp)| ((*name).to_string(), *temp))
+            .collect();
+        with_write_lock(&state.thermal.data, |guard| {
+            *guard = Arc::new(Some(ThermalData {
+                temps: Arc::new(temps),
+                fans: smallvec::SmallVec::new(),
+            }));
+        });
+    }
 
     #[tokio::test]
     async fn unified_toggle_forces_a_fan_write() {
@@ -316,6 +344,7 @@ mod tests {
             .thermal
             .last_success_ms
             .store(60_000, Ordering::Release);
+        store_thermal(&state, &[("CPU", 50)]);
         with_write_lock(&state.fan.per_fan_duty, |guard| {
             *guard = Arc::new(vec![100]);
         });
@@ -390,6 +419,7 @@ mod tests {
             .thermal
             .last_success_ms
             .store(60_000, Ordering::Release);
+        store_thermal(&state, &[("CPU", 50)]);
         with_write_lock(&state.fan.per_fan_duty, |guard| {
             *guard = Arc::new(vec![20, 100]);
         });
@@ -439,31 +469,20 @@ mod tests {
         );
     }
 
-    fn manual_ctx_with_temp<'a>(
+    fn manual_ctx<'a>(
         state: &'a AppState,
         ec: &'a Arc<dyn EcHw>,
         ramp: &'a mut Option<Vec<u32>>,
         stepper: &'a mut CurveStepper,
         per_fan_steppers: &'a mut Vec<CurveStepper>,
-        temp_c: i32,
-        duty: u32,
+        manual_duty: Option<u32>,
     ) -> FanCtx<'a> {
-        use crate::cli::ec_wrapper::ThermalData;
-        use std::collections::BTreeMap;
-        let mut temps = BTreeMap::new();
-        temps.insert("CPU".to_string(), temp_c);
-        with_write_lock(&state.thermal.data, |guard| {
-            *guard = Arc::new(Some(ThermalData {
-                temps: Arc::new(temps),
-                fans: smallvec::SmallVec::new(),
-            }));
-        });
         FanCtx {
             state,
             ec,
             mode: FanControlMode::Manual,
             now_ms: 60_000,
-            manual_duty: Some(duty),
+            manual_duty,
             curve_hysteresis: None,
             curve_rate_limit: None,
             curve_rate_limit_down: None,
@@ -480,6 +499,19 @@ mod tests {
             last_unified_duty: Some(true),
             just_resumed: false,
         }
+    }
+
+    fn manual_ctx_with_temp<'a>(
+        state: &'a AppState,
+        ec: &'a Arc<dyn EcHw>,
+        ramp: &'a mut Option<Vec<u32>>,
+        stepper: &'a mut CurveStepper,
+        per_fan_steppers: &'a mut Vec<CurveStepper>,
+        temp_c: i32,
+        duty: u32,
+    ) -> FanCtx<'a> {
+        store_thermal(state, &[("CPU", temp_c)]);
+        manual_ctx(state, ec, ramp, stepper, per_fan_steppers, Some(duty))
     }
 
     fn manual_test_state() -> AppState {
@@ -589,6 +621,208 @@ mod tests {
         assert!(
             ops.iter().all(|op| op != "autofanctrl"),
             "no handover below the floor: {ops:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn battery_only_readings_hand_back_to_firmware() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let state = manual_test_state();
+        store_thermal(&state, &[("Battery", 30)]);
+        let mock = Arc::new(MockEc::new());
+        let ec: Arc<dyn EcHw> = mock.clone();
+        let mut ramp = None;
+        let mut stepper = CurveStepper::new();
+        let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+        let mut ctx = manual_ctx(
+            &state,
+            &ec,
+            &mut ramp,
+            &mut stepper,
+            &mut per_fan_steppers,
+            Some(30),
+        );
+        assert!(matches!(run(&mut ctx).await, Flow::Next));
+        assert_eq!(ctx.last_handover_ms, 60_000);
+        assert_eq!(*mock.ops.lock().unwrap(), vec!["autofanctrl".to_string()]);
+        assert!(ramp.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_or_empty_thermal_sample_hands_back_to_firmware() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let cases: [Option<&[(&str, i32)]>; 2] = [None, Some(&[])];
+        for temps in cases {
+            let state = manual_test_state();
+            if let Some(temps) = temps {
+                store_thermal(&state, temps);
+            }
+            let mock = Arc::new(MockEc::new());
+            let ec: Arc<dyn EcHw> = mock.clone();
+            let mut ramp = None;
+            let mut stepper = CurveStepper::new();
+            let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+            let mut ctx = manual_ctx(
+                &state,
+                &ec,
+                &mut ramp,
+                &mut stepper,
+                &mut per_fan_steppers,
+                Some(30),
+            );
+            assert!(matches!(run(&mut ctx).await, Flow::Next));
+            assert_eq!(
+                *mock.ops.lock().unwrap(),
+                vec!["autofanctrl".to_string()],
+                "missing/empty thermal must hand over without writing duty"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn per_fan_battery_only_readings_hand_back_to_firmware() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let state = manual_test_state();
+        state.fan.unified_duty.store(false, Ordering::Release);
+        state.fan.fan_count.store(2, Ordering::Release);
+        with_write_lock(&state.fan.per_fan_duty, |guard| {
+            *guard = Arc::new(vec![30, 40]);
+        });
+        store_thermal(&state, &[("Battery", 30)]);
+        let mock = Arc::new(MockEc::new());
+        let ec: Arc<dyn EcHw> = mock.clone();
+        let mut ramp = None;
+        let mut stepper = CurveStepper::new();
+        let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+        let mut ctx = manual_ctx(
+            &state,
+            &ec,
+            &mut ramp,
+            &mut stepper,
+            &mut per_fan_steppers,
+            None,
+        );
+        ctx.last_unified_duty = Some(false);
+        assert!(matches!(run(&mut ctx).await, Flow::Next));
+        assert_eq!(*mock.ops.lock().unwrap(), vec!["autofanctrl".to_string()]);
+        assert!(
+            ramp.is_none(),
+            "handover must not build or write a per-fan ramp"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_non_battery_temp_writes_user_duty() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let state = manual_test_state();
+        // Battery runs hot while the only non-battery sensor is 50C: the
+        // battery reading must not drive Manual duty or the hot floor.
+        store_thermal(&state, &[("CPU", 50), ("Battery", 99)]);
+        let mock = Arc::new(MockEc::new());
+        let ec: Arc<dyn EcHw> = mock.clone();
+        let mut ramp = None;
+        let mut stepper = CurveStepper::new();
+        let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+        let mut ctx = manual_ctx(
+            &state,
+            &ec,
+            &mut ramp,
+            &mut stepper,
+            &mut per_fan_steppers,
+            Some(30),
+        );
+        assert!(matches!(run(&mut ctx).await, Flow::Done));
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["set_fan_duty(30,None)".to_string()]
+        );
+        assert_eq!(state.fan.last_applied_duty.load(Ordering::Acquire), 30);
+    }
+
+    #[tokio::test]
+    async fn hot_floor_uses_non_battery_max_above_95() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let state = manual_test_state();
+        store_thermal(&state, &[("CPU", 96), ("Battery", 20)]);
+        let mock = Arc::new(MockEc::new());
+        let ec: Arc<dyn EcHw> = mock.clone();
+        let mut ramp = None;
+        let mut stepper = CurveStepper::new();
+        let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+        let mut ctx = manual_ctx(
+            &state,
+            &ec,
+            &mut ramp,
+            &mut stepper,
+            &mut per_fan_steppers,
+            Some(30),
+        );
+        assert!(matches!(run(&mut ctx).await, Flow::Done));
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["set_fan_duty(90,None)".to_string()],
+            "96C non-battery max must floor 30% at 90%"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_recovers_after_invalid_temp_handover() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let state = manual_test_state();
+        store_thermal(&state, &[("Battery", 30)]);
+        let mock = Arc::new(MockEc::new());
+        let ec: Arc<dyn EcHw> = mock.clone();
+        let mut ramp = None;
+        let mut stepper = CurveStepper::new();
+        let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+        let mut ctx = manual_ctx(
+            &state,
+            &ec,
+            &mut ramp,
+            &mut stepper,
+            &mut per_fan_steppers,
+            Some(30),
+        );
+        assert!(matches!(run(&mut ctx).await, Flow::Next));
+        assert_eq!(*mock.ops.lock().unwrap(), vec!["autofanctrl".to_string()]);
+        // Non-battery temperature returns; the existing ramp/write path resumes.
+        store_thermal(&state, &[("CPU", 50)]);
+        assert!(matches!(run(&mut ctx).await, Flow::Done));
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec![
+                "autofanctrl".to_string(),
+                "set_fan_duty(30,None)".to_string()
+            ]
+        );
+        assert_eq!(state.fan.last_applied_duty.load(Ordering::Acquire), 30);
+    }
+
+    #[tokio::test]
+    async fn invalid_temp_handover_is_throttled() {
+        let _serial = crate::ec_serial::global_dispatch_test_lock().lock().await;
+        let state = manual_test_state();
+        store_thermal(&state, &[("Battery", 30)]);
+        let mock = Arc::new(MockEc::new());
+        let ec: Arc<dyn EcHw> = mock.clone();
+        let mut ramp = None;
+        let mut stepper = CurveStepper::new();
+        let mut per_fan_steppers: Vec<CurveStepper> = Vec::new();
+        let mut ctx = manual_ctx(
+            &state,
+            &ec,
+            &mut ramp,
+            &mut stepper,
+            &mut per_fan_steppers,
+            Some(30),
+        );
+        // 500ms ago: inside the one-second handover throttle window.
+        ctx.last_handover_ms = 59_500;
+        assert!(matches!(run(&mut ctx).await, Flow::Next));
+        assert_eq!(ctx.last_handover_ms, 59_500);
+        assert!(
+            mock.ops.lock().unwrap().is_empty(),
+            "repeated failover inside the throttle window must not write EC"
         );
     }
 }
