@@ -915,7 +915,11 @@ fn promote_modules(src: &std::path::Path, dst: &std::path::Path) -> Result<(), S
     }
 
     for (_, backup) in backups {
-        let _ = std::fs::remove_file(backup);
+        if let Err(e) = std::fs::remove_file(&backup) {
+            // The new set is already installed; a leftover backup is cleaned
+            // up by recover_module_backups(), which keeps a complete set.
+            warn!("failed to remove module backup {}: {e}", backup.display());
+        }
     }
     Ok(())
 }
@@ -985,12 +989,17 @@ fn restore_backups(backups: &[(std::path::PathBuf, std::path::PathBuf)]) {
     }
 }
 
-/// Repairs a promotion interrupted by process termination: restore the newest
-/// `.bak-*` for each module and drop abandoned `.new-*` files.
+/// Repairs a promotion interrupted by process termination.
+///
+/// When all required modules are already present as non-empty regular files,
+/// the promotion finished: stale `.bak-*` files are discarded and the new set
+/// is kept. Otherwise the old set is restored from the newest backup for each
+/// module and abandoned `.new-*` files are dropped.
 ///
 /// `promote_modules` normally rolls back on handled errors. This covers the
 /// harder case where the process dies after the old files were renamed but
-/// before the new set was installed.
+/// before the new set was installed, and the cleanup case where backups
+/// survived a completed promotion.
 fn recover_module_backups(dir: &Path) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -1004,11 +1013,19 @@ fn recover_module_backups(dir: &Path) -> Result<(), String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         for module in REQUIRED_MODULES {
             if name.starts_with(&format!("{module}.bak-")) {
-                let modified = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                backups.push((module.to_string(), entry.path(), modified));
+                let path = entry.path();
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        backups.push((module.to_string(), path, modified));
+                    }
+                    Ok(_) => {
+                        warn!("ignoring non-file module backup {}", path.display());
+                    }
+                    Err(e) => {
+                        warn!("cannot inspect module backup {}: {e}", path.display());
+                    }
+                }
                 break;
             }
             if name.starts_with(&format!("{module}.new-")) {
@@ -1018,6 +1035,42 @@ fn recover_module_backups(dir: &Path) -> Result<(), String> {
         }
     }
     if backups.is_empty() && temporaries.is_empty() {
+        return Ok(());
+    }
+
+    // A complete target set means the promotion finished; a crash during
+    // backup cleanup must not roll the upgraded set back or leave only some
+    // modules old (a mixed set).
+    let complete = REQUIRED_MODULES.iter().all(|module| {
+        std::fs::symlink_metadata(dir.join(module))
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    });
+    if complete {
+        let mut first_error = None;
+        for (_, backup, _) in &backups {
+            if let Err(e) = std::fs::remove_file(backup) {
+                warn!(
+                    "cannot remove stale module backup {}: {e}",
+                    backup.display()
+                );
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "cannot remove stale module backup {}: {e}",
+                        backup.display()
+                    )
+                });
+            }
+        }
+        for temporary in temporaries {
+            let _ = std::fs::remove_file(temporary);
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        tracing::warn!(
+            "discarded stale module backups in {}; kept the complete module set",
+            dir.display()
+        );
         return Ok(());
     }
 
@@ -1032,7 +1085,7 @@ fn recover_module_backups(dir: &Path) -> Result<(), String> {
         candidates.sort_by_key(|(_, _, modified)| *modified);
         let (_, backup, _) = candidates.pop().expect("non-empty candidates");
         let target = dir.join(module);
-        if target.exists() {
+        if std::fs::symlink_metadata(&target).is_ok() {
             std::fs::remove_file(&target)
                 .map_err(|e| format!("cannot replace partial {module}: {e}"))?;
         }
@@ -1465,6 +1518,97 @@ mod tests {
                 .join(format!("{INTEL_MCHBAR_FILE}.new-test"))
                 .exists()
         );
+    }
+
+    #[test]
+    fn recover_restores_whole_old_set_when_promotion_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        // All three old files were backed up; only the first new file landed.
+        std::fs::write(dir.path().join(INTEL_MSR_FILE), "new-msr").unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(
+                dir.path().join(format!("{name}.bak-test")),
+                format!("old-{name}"),
+            )
+            .unwrap();
+        }
+
+        recover_module_backups(dir.path()).unwrap();
+
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                format!("old-{name}")
+            );
+            assert!(!dir.path().join(format!("{name}.bak-test")).exists());
+        }
+    }
+
+    #[test]
+    fn recover_keeps_complete_new_set_and_drops_stale_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        // Promotion finished but process died while removing backups, or a
+        // removal failed. Recovery must keep the new set, never mix old files
+        // back in or roll the update back.
+        for name in REQUIRED_MODULES {
+            std::fs::write(dir.path().join(name), format!("new-{name}")).unwrap();
+            if name != RYZEN_SMU_FILE {
+                std::fs::write(
+                    dir.path().join(format!("{name}.bak-test")),
+                    format!("old-{name}"),
+                )
+                .unwrap();
+            }
+        }
+        std::fs::write(
+            dir.path().join(format!("{INTEL_MSR_FILE}.new-test")),
+            "temporary",
+        )
+        .unwrap();
+
+        recover_module_backups(dir.path()).unwrap();
+
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                format!("new-{name}")
+            );
+        }
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".bak-") && !name.contains(".new-"),
+                "stale file left after recovery: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn recover_keeps_untouched_old_modules_while_restoring_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        // Crash during the backup loop: only the first module was backed up.
+        // The other two old modules were never moved and must stay as-is.
+        std::fs::write(
+            dir.path().join(format!("{INTEL_MSR_FILE}.bak-test")),
+            "old-msr",
+        )
+        .unwrap();
+        for name in [INTEL_MCHBAR_FILE, RYZEN_SMU_FILE] {
+            std::fs::write(dir.path().join(name), format!("old-{name}")).unwrap();
+        }
+
+        recover_module_backups(dir.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(INTEL_MSR_FILE)).unwrap(),
+            "old-msr"
+        );
+        for name in [INTEL_MCHBAR_FILE, RYZEN_SMU_FILE] {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                format!("old-{name}")
+            );
+        }
     }
 
     #[test]

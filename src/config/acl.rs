@@ -222,6 +222,11 @@ fn sid_from_string(value: &str) -> Result<(Vec<u8>, usize), String> {
     // SAFETY: null-terminated string; sid is freed below.
     let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr() as PCWSTR, &mut sid) };
     if ok == 0 || sid.is_null() {
+        if !sid.is_null() {
+            // SAFETY: sid was allocated by ConvertStringSidToSidW even though
+            // the call reported failure.
+            unsafe { LocalFree(sid) };
+        }
         return Err(format!(
             "cannot create TrustedInstaller SID: {}",
             std::io::Error::last_os_error()
@@ -1132,5 +1137,45 @@ mod tests {
         assert!(
             dacl_has_untrusted_ace(bad_sid_acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted).is_err()
         );
+    }
+
+    #[test]
+    fn installer_acl_guard_fails_closed_on_null_or_empty_dacl() {
+        // Static regression lock for the inline Inno Setup ACL check that CI
+        // renders into framework-crate.iss. The elevated uninstaller trusts
+        // the app directory only when the script exits 0, so a null, absent
+        // or empty DACL must fail closed with exit 7 before any owner or ACE
+        // inspection: an empty DACL iterates zero ACEs and would otherwise
+        // fall through to exit 0 (trusted). See backlog #2 (HIGH-01).
+        let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".github")
+            .join("workflows")
+            .join("ci.yml");
+        let ci = std::fs::read_to_string(&workflow)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", workflow.display()));
+
+        // Any query or translate failure aborts with a non-zero exit code.
+        assert!(ci.contains(r"$ErrorActionPreference=''Stop'';"));
+        // Null/absent/empty DACLs are rejected before the owner and ACE checks.
+        let guard = ci
+            .find(r"if($acl.Sddl -notmatch ''D:[A-Z]*\(''){exit 7};")
+            .expect("installer SDDL DACL presence guard (exit 7) is missing");
+        let owner_check = ci
+            .find("Security.Principal.NTAccount($acl.Owner)")
+            .expect("installer owner check is missing");
+        let ace_loop = ci
+            .find("foreach($ace in $acl.Access)")
+            .expect("installer ACE iteration is missing");
+        assert!(guard < owner_check && guard < ace_loop);
+        // The script's allowlist must stay identical to this module's:
+        // Builtin Administrators, SYSTEM and the TrustedInstaller SID above.
+        let allowlist =
+            format!("$allowed=@(''S-1-5-32-544'',''S-1-5-18'',''{TRUSTED_INSTALLER_SID}'');");
+        assert!(
+            ci.contains(&allowlist),
+            "installer allowlist drifted from the Rust ACL allowlist"
+        );
+        // Fail-closed wiring: a non-zero exit or a failed launch is untrusted.
+        assert!(ci.contains("Result := (ResultCode = 0);"));
     }
 }

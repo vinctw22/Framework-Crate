@@ -300,12 +300,23 @@ jobs:
               'exit 0' +
               '';
 
+          var
+            AppDirTrustedChecked: Boolean;
+            AppDirTrustedResult: Boolean;
+
           function AppDirIsTrusted: Boolean;
           var
             AppDir, Exe, Root, Params, Cmd, PowerShell: String;
             ResultCode: Integer;
           begin
+            if AppDirTrustedChecked then
+            begin
+              Result := AppDirTrustedResult;
+              Exit;
+            end;
+            AppDirTrustedChecked := True;
             Result := False;
+            AppDirTrustedResult := False;
             AppDir := ExpandConstant('{app}');
             Root := ExpandConstant('{autopf}');
             Exe := AppDir + '\{#MyAppExeName}';
@@ -332,6 +343,7 @@ jobs:
             if ResultCode <> 0 then
               Log('AppDirIsTrusted: rejected by the ACL check (code ' + IntToStr(ResultCode) + ')');
             Result := (ResultCode = 0);
+            AppDirTrustedResult := Result;
           end;
 
           procedure CurStepChanged(CurStep: TSetupStep);
