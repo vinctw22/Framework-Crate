@@ -54,7 +54,9 @@ jobs:
         run: cargo build --locked --verbose
 
       - name: Test
-        run: cargo test --locked --verbose
+        # --nocapture: environment-driven test skips report their reason via
+        # eprintln, and captured output is discarded for passing tests.
+        run: cargo test --locked --verbose -- --nocapture
 
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings

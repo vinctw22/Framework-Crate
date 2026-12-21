@@ -774,6 +774,201 @@ mod tests {
             .map(ToOwned::to_owned)
     }
 
+    /// Reads the SID strings of every ACCESS_ALLOWED ACE in the file's DACL,
+    /// mirroring the production read path (GetNamedSecurityInfoW plus a
+    /// bounds-checked ACE walk) but assembled entirely test-side. Canonical
+    /// SID strings from ConvertSidToStringSidW avoid the localized friendly
+    /// names `icacls` prints, so the precondition check cannot be skewed by
+    /// the machine's display language.
+    fn read_allow_ace_sids(path: &std::path::Path) -> Result<Vec<String>, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+        use windows_sys::core::PCWSTR;
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: null-terminated path; dacl points into sd and sd is freed
+        // on every path below.
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr() as PCWSTR,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if err != 0 || sd.is_null() {
+            if !sd.is_null() {
+                // SAFETY: sd was allocated by the call above.
+                unsafe { LocalFree(sd) };
+            }
+            return Err(format!(
+                "cannot read DACL for {}: {}",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<temp file>"),
+                std::io::Error::from_raw_os_error(err as i32)
+            ));
+        }
+        if dacl.is_null() {
+            // A NULL DACL grants full access to everyone: an environment in
+            // that state cannot host the pristine-DACL precondition, so the
+            // caller skips just like it does for query errors.
+            // SAFETY: sd was allocated by GetNamedSecurityInfoW above.
+            unsafe { LocalFree(sd) };
+            return Err(format!(
+                "null DACL for {}",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<temp file>")
+            ));
+        }
+        // SAFETY: dacl points to a valid ACL owned by sd; every read is
+        // bounds-checked against AclSize/AceSize before dereferencing, and
+        // each callee-allocated SID string is freed right after it is copied.
+        let walked = unsafe {
+            let mut sids = Vec::new();
+            let acl_size = (*dacl).AclSize as usize;
+            let mut offset = std::mem::size_of::<ACL>();
+            let mut result: Result<(), String> = Ok(());
+            for _ in 0..(*dacl).AceCount as usize {
+                if offset + std::mem::size_of::<ACE_HEADER>() > acl_size {
+                    result = Err("malformed DACL: ACE header exceeds ACL".to_string());
+                    break;
+                }
+                let header = &*((dacl as *const u8).add(offset) as *const ACE_HEADER);
+                let size = header.AceSize as usize;
+                if size < 16 || offset + size > acl_size {
+                    result = Err("malformed DACL: invalid ACE size".to_string());
+                    break;
+                }
+                if header.AceType as u32 == ACCESS_ALLOWED_ACE_TYPE {
+                    let ace = &*((dacl as *const u8).add(offset) as *const ACCESS_ALLOWED_ACE);
+                    let sid = &ace.SidStart as *const u32 as *const u8;
+                    let sid_len = 8 + 4 * (*sid.add(1) as usize);
+                    if sid_len > size - 8 {
+                        result = Err("malformed DACL: invalid ACE SID".to_string());
+                        break;
+                    }
+                    let mut string_sid: windows_sys::core::PWSTR = std::ptr::null_mut();
+                    // SAFETY: sid points to a valid SID inside the checked
+                    // ACE bounds; the translated string is freed below.
+                    if ConvertSidToStringSidW(sid as *mut core::ffi::c_void, &mut string_sid) == 0 {
+                        if !string_sid.is_null() {
+                            // SAFETY: allocated by ConvertSidToStringSidW
+                            // even though the call reported failure.
+                            LocalFree(string_sid as *mut core::ffi::c_void);
+                        }
+                        result = Err(format!(
+                            "cannot translate ACE SID: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                        break;
+                    }
+                    // SID strings are short; the cap only guards against a
+                    // runaway scan of a non-terminated buffer.
+                    let mut len = 0usize;
+                    while len < 512 && *string_sid.add(len) != 0 {
+                        len += 1;
+                    }
+                    if len == 512 {
+                        // SAFETY: allocated by ConvertSidToStringSidW above.
+                        LocalFree(string_sid as *mut core::ffi::c_void);
+                        result = Err("malformed DACL: unterminated SID string".to_string());
+                        break;
+                    }
+                    sids.push(String::from_utf16_lossy(core::slice::from_raw_parts(
+                        string_sid, len,
+                    )));
+                    // SAFETY: allocated by ConvertSidToStringSidW above.
+                    LocalFree(string_sid as *mut core::ffi::c_void);
+                }
+                offset += size;
+            }
+            result.map(|()| sids)
+        };
+        // SAFETY: sd was allocated by GetNamedSecurityInfoW above.
+        unsafe { LocalFree(sd) };
+        walked
+    }
+
+    /// Outcome of comparing the DACL's actual allow-ACE SID set against the
+    /// set the live test grants.
+    #[derive(Debug, PartialEq, Eq)]
+    enum SidSetCheck {
+        /// Every allow-ACE SID is one the test put there (or a subset of
+        /// the expected principals; an empty set holds nothing untrusted).
+        Pristine,
+        /// The environment injected explicit ACEs the test cannot remove:
+        /// `icacls /inheritance:r` only clears *inherited* ACEs, while
+        /// server images keep explicit extras (e.g. a CREATOR SID ACE,
+        /// S-1-3-0/S-1-3-1).
+        Extra(Vec<String>),
+    }
+
+    /// Pure precondition check: any actual SID outside `expected` means the
+    /// live DACL scenario is unconstructible on this machine, so the live
+    /// test must skip instead of failing on environment state. The check
+    /// never reports Extra for a set that this test could itself have
+    /// produced: its grants plant exactly the two expected principals and
+    /// nothing else, so any other SID present is environmental by
+    /// construction. At the margin an over-skip is possible — an injected
+    /// read-only ACE or a trusted SID outside `expected` also classifies as
+    /// Extra — but that direction is safe: it forfeits this test's run on
+    /// that image and never turns a real failure into a pass.
+    fn classify_ace_sids(actual: &[String], expected: &[&str]) -> SidSetCheck {
+        let extra: Vec<String> = actual
+            .iter()
+            .filter(|sid| !expected.contains(&sid.as_str()))
+            .cloned()
+            .collect();
+        if extra.is_empty() {
+            SidSetCheck::Pristine
+        } else {
+            SidSetCheck::Extra(extra)
+        }
+    }
+
+    #[test]
+    fn ace_sid_set_check_separates_pristine_from_injected() {
+        let expected = ["S-1-5-18", "S-1-5-32-544"];
+        // Pristine: exactly what the live test grants, in either order.
+        let pristine = vec!["S-1-5-32-544".to_string(), "S-1-5-18".to_string()];
+        assert_eq!(
+            classify_ace_sids(&pristine, &expected),
+            SidSetCheck::Pristine
+        );
+        // Extra: the runner scenario, an explicit CREATOR SID ACE.
+        let injected = vec![
+            "S-1-5-18".to_string(),
+            "S-1-3-1".to_string(),
+            "S-1-5-32-544".to_string(),
+        ];
+        assert_eq!(
+            classify_ace_sids(&injected, &expected),
+            SidSetCheck::Extra(vec!["S-1-3-1".to_string()])
+        );
+        // Empty set: nothing to flag, mirroring the production semantics of
+        // an empty (non-NULL) DACL.
+        assert_eq!(classify_ace_sids(&[], &expected), SidSetCheck::Pristine);
+    }
+
     #[test]
     fn untrusted_modify_rejects_specific_user_and_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -783,10 +978,40 @@ mod tests {
         // Remove inherited user ACEs, then grant only the trusted principals.
         // The file is still owned by the test user, which must be rejected even
         // when the DACL itself is clean.
-        if !run_icacls(&path, &["/inheritance:r"])
-            || !run_icacls(&path, &["/grant", "*S-1-5-18:F"])
-            || !run_icacls(&path, &["/grant", "*S-1-5-32-544:F"])
+        if !run_icacls(&path, &["/inheritance:r"]) {
+            eprintln!(
+                "cannot construct live DACL scenario; skipping live DACL test: icacls /inheritance:r failed"
+            );
+            return;
+        }
+        if !run_icacls(&path, &["/grant", "*S-1-5-18:F"]) {
+            eprintln!(
+                "cannot construct live DACL scenario; skipping live DACL test: icacls grant SYSTEM failed"
+            );
+            return;
+        }
+        if !run_icacls(&path, &["/grant", "*S-1-5-32-544:F"]) {
+            eprintln!(
+                "cannot construct live DACL scenario; skipping live DACL test: icacls grant Administrators failed"
+            );
+            return;
+        }
+        // Precondition: the DACL must hold only the two trusted principals.
+        // Images that keep an *explicit* extra ACE (see SidSetCheck::Extra)
+        // cannot host this scenario, so skip like the icacls failures above
+        // instead of failing the evaluation. With Pristine confirmed, the
+        // assertion below is a real bug detector, never environment noise.
+        let actual_sids = match read_allow_ace_sids(&path) {
+            Ok(sids) => sids,
+            Err(e) => {
+                eprintln!("cannot read DACL precondition; skipping live DACL test: {e}");
+                return;
+            }
+        };
+        if let SidSetCheck::Extra(extra) =
+            classify_ace_sids(&actual_sids, &["S-1-5-18", "S-1-5-32-544"])
         {
+            eprintln!("environment injects extra ACE; skipping live DACL test: {extra:?}");
             return;
         }
         let trusted = trusted_sids().expect("trusted SIDs");
@@ -800,15 +1025,50 @@ mod tests {
         );
 
         let Some(sid) = current_user_sid() else {
+            eprintln!(
+                "cannot construct live DACL scenario; skipping live DACL test: cannot resolve current user SID"
+            );
             return;
         };
         let grant = format!("*{sid}:W");
         if !run_icacls(&path, &["/grant", grant.as_str()]) {
+            eprintln!(
+                "cannot construct live DACL scenario; skipping live DACL test: icacls grant for the current user failed"
+            );
             return;
         }
         assert!(
             acl_has_untrusted_ace(&path, PRIVILEGED_MODIFY_MASK, &trusted).expect("ACL query"),
             "a modify ACE for a specific user must be rejected"
+        );
+    }
+
+    /// Outcome-level pin for [`has_untrusted_modify_ace`]: a file this test just
+    /// created must be rejected on every image, with no icacls dependency and no
+    /// precondition gate. The ownership premise is exact — the file is owned by
+    /// the suite's executor, never a trusted principal. On a normal client image,
+    /// though, that same fresh file's *inherited* full-control ACE for the
+    /// executor is itself untrusted (`icacls` shows `(I)(F)` for SYSTEM,
+    /// Administrators and the executor: inherited but effective, not
+    /// inherit-only), so the DACL alone already flags it. This assertion
+    /// therefore pins the rejection *outcome*; owner check and DACL check are not
+    /// individually distinguishable here, and removing the owner branch of
+    /// `has_untrusted_modify_ace` leaves this test green on such an image. The
+    /// live test above is the only owner-branch discriminator, precisely because
+    /// it asserts after its precondition has established a trusted-only DACL —
+    /// which is also why it cannot run on images that inject explicit ACEs, and
+    /// why a pure owner-side weakening has no CI coverage. Treat a red run here
+    /// as a question about which account ran the suite: a trusted executor
+    /// invalidates the ownership premise, and the run may then be red or quietly
+    /// rescued by the DACL.
+    #[test]
+    fn executor_owned_new_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain-new.toml");
+        std::fs::write(&path, "x = 1").unwrap();
+        assert!(
+            has_untrusted_modify_ace(&path).expect("ACL query"),
+            "a file owned by the test executor must be rejected"
         );
     }
 
@@ -998,6 +1258,54 @@ mod tests {
                 .expect("valid DACL"),
             "inherit-only ACEs do not grant access on the object itself"
         );
+    }
+
+    #[test]
+    fn creator_owner_modify_ace_is_untrusted() {
+        // Hermetic compensation for the live DACL test skipping on images
+        // that inject an explicit CREATOR SID ACE: a synthetic DACL of the
+        // two trusted principals plus a CREATOR modify ACE must still be
+        // flagged. SID display names differ per tool: Windows resolves
+        // S-1-3-0 to CREATOR OWNER and S-1-3-1 to CREATOR GROUP, so cover
+        // both strings. Neither is in trusted_sids(), so the flag decision
+        // is the same either way.
+        //
+        // Hand-computed S-1-3-1 bytes cross-checked against the OS below:
+        // revision 1, one sub-authority, identifier authority 3 (CREATOR
+        // SID, big-endian in header bytes 2..8), RID 1.
+        let trusted = trusted_sids().expect("trusted SIDs");
+        let creator_group = [1u8, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0];
+        let (os_bytes, os_len) = sid_from_string("S-1-3-1").expect("S-1-3-1 SID");
+        assert_eq!(
+            creator_group.as_slice(),
+            &os_bytes[..os_len],
+            "hand-computed S-1-3-1 SID bytes drifted from the OS conversion"
+        );
+        for sid_text in ["S-1-3-0", "S-1-3-1"] {
+            let (creator, _) = sid_from_string(sid_text)
+                .unwrap_or_else(|e| panic!("cannot build {sid_text} SID: {e}"));
+            let aces = vec![
+                simple_ace(
+                    ACCESS_ALLOWED_ACE_TYPE,
+                    0,
+                    PRIVILEGED_MODIFY_MASK,
+                    &trusted[0].0,
+                ),
+                simple_ace(
+                    ACCESS_ALLOWED_ACE_TYPE,
+                    0,
+                    PRIVILEGED_MODIFY_MASK,
+                    &trusted[1].0,
+                ),
+                simple_ace(ACCESS_ALLOWED_ACE_TYPE, 0, PRIVILEGED_MODIFY_MASK, &creator),
+            ];
+            let acl = build_acl(&aces);
+            assert!(
+                dacl_has_untrusted_ace(acl.as_ptr(), PRIVILEGED_MODIFY_MASK, &trusted)
+                    .expect("valid DACL"),
+                "an explicit {sid_text} modify ACE must be flagged as untrusted"
+            );
+        }
     }
 
     #[test]
