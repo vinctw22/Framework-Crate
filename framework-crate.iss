@@ -4,7 +4,7 @@
 ; /DMyAppVersion=<Cargo.toml version>; keep the fallback below equal to
 ; Cargo.toml's version so direct ISCC debugging works without a build script.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.11"
+  #define MyAppVersion "0.9.12"
 #endif
 
 #define MyAppName "Framework Crate"
