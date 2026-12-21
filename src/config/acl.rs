@@ -1141,29 +1141,27 @@ mod tests {
 
     #[test]
     fn installer_acl_guard_fails_closed_on_null_or_empty_dacl() {
-        // Static regression lock for the inline Inno Setup ACL check that CI
-        // renders into framework-crate.iss. The elevated uninstaller trusts
+        // Static regression lock for the Inno Setup ACL check compiled by CI
+        // from the tracked framework-crate.iss. The elevated uninstaller trusts
         // the app directory only when the script exits 0, so a null, absent
         // or empty DACL must fail closed with exit 7 before any owner or ACE
         // inspection: an empty DACL iterates zero ACEs and would otherwise
         // fall through to exit 0 (trusted). See backlog #2 (HIGH-01).
-        let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".github")
-            .join("workflows")
-            .join("ci.yml");
-        let ci = std::fs::read_to_string(&workflow)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", workflow.display()));
+        let installer_source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("framework-crate.iss");
+        let iss = std::fs::read_to_string(&installer_source)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", installer_source.display()));
 
         // Any query or translate failure aborts with a non-zero exit code.
-        assert!(ci.contains(r"$ErrorActionPreference=''Stop'';"));
+        assert!(iss.contains(r"$ErrorActionPreference=''Stop'';"));
         // Null/absent/empty DACLs are rejected before the owner and ACE checks.
-        let guard = ci
+        let guard = iss
             .find(r"if($acl.Sddl -notmatch ''D:[A-Z]*\(''){exit 7};")
             .expect("installer SDDL DACL presence guard (exit 7) is missing");
-        let owner_check = ci
+        let owner_check = iss
             .find("Security.Principal.NTAccount($acl.Owner)")
             .expect("installer owner check is missing");
-        let ace_loop = ci
+        let ace_loop = iss
             .find("foreach($ace in $acl.Access)")
             .expect("installer ACE iteration is missing");
         assert!(guard < owner_check && guard < ace_loop);
@@ -1172,10 +1170,104 @@ mod tests {
         let allowlist =
             format!("$allowed=@(''S-1-5-32-544'',''S-1-5-18'',''{TRUSTED_INSTALLER_SID}'');");
         assert!(
-            ci.contains(&allowlist),
+            iss.contains(&allowlist),
             "installer allowlist drifted from the Rust ACL allowlist"
         );
         // Fail-closed wiring: a non-zero exit or a failed launch is untrusted.
-        assert!(ci.contains("Result := (ResultCode = 0);"));
+        assert!(iss.contains("Result := (ResultCode = 0);"));
+    }
+
+    fn read_repo_file(relative: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+    }
+
+    #[test]
+    fn installer_source_version_and_output_track_cargo_manifest() {
+        let iss = read_repo_file("framework-crate.iss");
+        let fallback = format!("#define MyAppVersion \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            iss.contains(&fallback),
+            "framework-crate.iss fallback version drifted from Cargo.toml ({fallback})"
+        );
+        assert!(
+            iss.lines().any(|line| line.trim() == "OutputDir=dist"),
+            "framework-crate.iss must emit installers into dist/"
+        );
+        assert!(
+            iss.lines().any(
+                |line| line.trim() == "OutputBaseFilename=FrameworkCrate-Setup-{#MyAppVersion}"
+            ),
+            "installer output name drifted from the name CI expects"
+        );
+    }
+
+    #[test]
+    fn ci_compiles_the_tracked_root_installer_source() {
+        let ci = read_repo_file(".github/workflows/ci.yml");
+        assert!(
+            ci.contains("& $iscc \"/DMyAppVersion=$version\" framework-crate.iss"),
+            "CI must compile the tracked root framework-crate.iss with the Cargo version"
+        );
+        assert!(
+            !ci.contains("installer\\framework-crate.iss"),
+            "CI must not reference the removed installer/ copy"
+        );
+        assert!(
+            !ci.contains("Set-Content -Path framework-crate.iss"),
+            "CI must compile the tracked framework-crate.iss instead of generating it inline"
+        );
+    }
+
+    #[test]
+    fn installer_acl_mask_matches_privileged_modify_mask() {
+        let iss = read_repo_file("framework-crate.iss");
+        let expected = format!("$mask=0x{:X};", PRIVILEGED_MODIFY_MASK);
+        assert!(
+            iss.contains(&expected),
+            "installer ACL mask drifted from PRIVILEGED_MODIFY_MASK ({expected})"
+        );
+    }
+
+    #[test]
+    fn installer_app_id_matches_winget_product_code() {
+        let iss = read_repo_file("framework-crate.iss");
+        assert!(
+            iss.contains("AppId={{C7165D6D-ADB1-4252-8A0C-67732FBAB266}"),
+            "installer AppId drifted from the winget ProductCode"
+        );
+        assert!(
+            iss.contains("PrivilegesRequired=admin"),
+            "installer must stay admin-elevated for Program Files and SYSTEM tasks"
+        );
+        let winget = read_repo_file(".github/winget/installer.yaml");
+        assert!(
+            winget.contains("ProductCode: \"{C7165D6D-ADB1-4252-8A0C-67732FBAB266}_is1\""),
+            "winget ProductCode drifted from the installer AppId"
+        );
+        assert!(
+            winget.contains("ElevationRequirement: elevationRequired"),
+            "winget elevation requirement must match the admin installer"
+        );
+    }
+
+    #[test]
+    fn release_and_winget_jobs_render_one_manifest_source() {
+        let ci = read_repo_file(".github/workflows/ci.yml");
+        assert!(
+            !ci.contains("winget-manifest.singleton"),
+            "release job must not embed a separate singleton winget manifest"
+        );
+        for template in [
+            ".github\\winget\\version.yaml",
+            ".github\\winget\\locale.en-US.yaml",
+            ".github\\winget\\installer.yaml",
+        ] {
+            assert!(
+                ci.contains(template),
+                "CI must render {template} instead of an inline manifest"
+            );
+        }
     }
 }
