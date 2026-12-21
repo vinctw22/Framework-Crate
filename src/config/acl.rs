@@ -1146,7 +1146,7 @@ mod tests {
         // the app directory only when the script exits 0, so a null, absent
         // or empty DACL must fail closed with exit 7 before any owner or ACE
         // inspection: an empty DACL iterates zero ACEs and would otherwise
-        // fall through to exit 0 (trusted). See backlog #2 (HIGH-01).
+        // fall through to exit 0 (trusted).
         let installer_source =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("framework-crate.iss");
         let iss = std::fs::read_to_string(&installer_source)
