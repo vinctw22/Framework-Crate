@@ -3,12 +3,30 @@
 //! PawnIO verifies every module signature before loading it.
 
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tracing::{debug, warn};
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DISPOSITION_INFORMATION, FILE_ID_BOTH_DIR_INFORMATION,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileDispositionInformation, FileIdBothDirectoryInformation,
+    FileRenameInformation, NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
+};
+use windows_sys::Win32::Foundation::{
+    HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
+    UNICODE_STRING,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, GetDiskFreeSpaceExW,
+    GetFileInformationByHandle, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::staging::{StagingDir, file_identity, lock_zip, open_plain_dir, open_plain_dir_read};
 
@@ -139,10 +157,17 @@ pub(super) fn proc_failure_detail(output: &std::process::Output) -> String {
 /// are untouched, because this is also called from the self-heal path inside
 /// `pawnio_modules_version`, and forcing a re-read plus SHA-256 re-verification
 /// of both files from a getter would be a needless cost.
-fn persist_local_modules_version(dir: &std::path::Path, tag: &str) {
-    let path = dir.join(MODULES_VERSION_FILE);
-    let _ = std::fs::remove_file(&path);
-    if let Ok(mut f) = create_new_file(&path) {
+fn persist_local_modules_version(dir: &ModulesDir, tag: &str) {
+    let _ = remove_relative_entry(dir.handle(), MODULES_VERSION_FILE);
+    if let Ok(mut f) = relative_open(
+        dir.handle(),
+        MODULES_VERSION_FILE,
+        FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        FILE_ATTRIBUTE_NORMAL,
+    ) {
         use std::io::Write;
         let _ = writeln!(f, "{}", tag);
     }
@@ -323,6 +348,13 @@ impl ModulesDir {
         &self.path
     }
 
+    /// Directory handle pinned for the whole module transaction. Child
+    /// verification, promotion, rollback and recovery are all relative to
+    /// this handle, never re-resolved from `path`.
+    fn handle(&self) -> &std::fs::File {
+        &self.handle
+    }
+
     /// Re-checks the pinned directory handles and that each path still
     /// resolves to the same object. The DELETE access held by
     /// `open_plain_dir` plus the no-delete share mode blocks replacement of
@@ -374,6 +406,388 @@ impl ModulesDir {
     }
 }
 
+fn nt_error(status: NTSTATUS) -> std::io::Error {
+    // SAFETY: RtlNtStatusToDosError is a pure FFI mapping with no pointers.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    std::io::Error::from_raw_os_error(code as i32)
+}
+
+fn relative_name_bytes(name: &str) -> std::io::Result<Vec<u16>> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(|c| c == '\0')
+        || name.encode_utf16().count() > 255
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid relative file name: {name:?}"),
+        ));
+    }
+    Ok(name.encode_utf16().collect())
+}
+
+/// Opens a single child entry relative to a pinned directory handle.
+/// `FILE_OPEN_REPARSE_POINT` keeps a planted symlink from being followed;
+/// callers inspect the resulting handle before using it.
+fn relative_open(
+    dir: &std::fs::File,
+    name: &str,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    file_attributes: u32,
+) -> std::io::Result<std::fs::File> {
+    let mut wide = relative_name_bytes(name)?;
+    let byte_len = (wide.len() * 2) as u16;
+    let us = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir.as_raw_handle() as HANDLE,
+        ObjectName: &us,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    // SAFETY: IO_STATUS_BLOCK is a plain C struct for which all-zero is valid.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: `wide`, `us`, `oa` and `iosb` are live for the duration of the
+    // call; `RootDirectory` is the borrowed live directory handle and the
+    // relative name is validated above. The optional pointers are null.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            file_attributes,
+            share,
+            disposition,
+            options,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    // SAFETY: NtCreateFile succeeded and returned a unique owned handle.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+fn handle_info(file: &std::fs::File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain C output struct for which
+    // all-zero is a valid initial value.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live handle and `info` is a valid writable struct.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+fn info_is_regular_file(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+    info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+fn info_len(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {
+    (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow)
+}
+
+fn open_regular_relative(
+    dir: &std::fs::File,
+    name: &str,
+    access: u32,
+    share: u32,
+) -> std::io::Result<std::fs::File> {
+    let file = relative_open(
+        dir,
+        name,
+        access,
+        share,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        0,
+    )?;
+    let info = handle_info(&file)?;
+    if !info_is_regular_file(&info) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{name} is not a regular file"),
+        ));
+    }
+    Ok(file)
+}
+
+fn open_relative_for_rename(dir: &std::fs::File, name: &str) -> std::io::Result<std::fs::File> {
+    relative_open(
+        dir,
+        name,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        0,
+    )
+}
+
+fn mark_delete(file: &std::fs::File) -> std::io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    // SAFETY: IO_STATUS_BLOCK is a plain C struct for which all-zero is valid.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live handle; `disposition` and `iosb` are live
+    // writable output for the exact information class and size passed.
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle() as HANDLE,
+            &mut iosb,
+            &disposition as *const FILE_DISPOSITION_INFORMATION as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFORMATION>() as u32,
+            FileDispositionInformation,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
+}
+
+/// Removes a child entry through the pinned directory handle. A planted
+/// symlink is removed itself, never followed; directories are rejected.
+fn remove_relative_entry(dir: &std::fs::File, name: &str) -> std::io::Result<()> {
+    let file = relative_open(
+        dir,
+        name,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        0,
+    )?;
+    let info = handle_info(&file)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} is a directory"),
+        ));
+    }
+    mark_delete(&file)?;
+    drop(file);
+    Ok(())
+}
+
+/// Renames an already-open file to a child name under `dest_dir`, replacing
+/// any existing directory entry at the destination without following it.
+fn rename_relative_handle(
+    file: &std::fs::File,
+    dest_dir: &std::fs::File,
+    dest_name: &str,
+) -> std::io::Result<()> {
+    let wide = relative_name_bytes(dest_name)?;
+    let header = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let name_bytes = wide.len() * 2;
+    let total = header + name_bytes;
+    // FILE_RENAME_INFORMATION is pointer-aligned (RootDirectory follows the
+    // boolean/union), so back the variable-length record with u64 storage.
+    let mut buf = vec![0u64; total.div_ceil(8)];
+    let base = buf.as_mut_ptr() as *mut u8;
+    // SAFETY: the u64-backed buffer is 8-byte aligned and zero-initialized
+    // with length >= `total`; each store targets a distinct field within the
+    // allocated range using unaligned writes matching `FILE_RENAME_INFORMATION`.
+    unsafe {
+        base.cast::<bool>().write_unaligned(true);
+        base.add(std::mem::offset_of!(FILE_RENAME_INFORMATION, RootDirectory))
+            .cast::<HANDLE>()
+            .write_unaligned(dest_dir.as_raw_handle() as HANDLE);
+        base.add(std::mem::offset_of!(
+            FILE_RENAME_INFORMATION,
+            FileNameLength
+        ))
+        .cast::<u32>()
+        .write_unaligned(name_bytes as u32);
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, base.add(header), name_bytes);
+    }
+    // SAFETY: IO_STATUS_BLOCK is a plain C struct for which all-zero is valid.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live handle, `dest_dir` backs the copied root
+    // handle, and `buf` holds a complete `FILE_RENAME_INFORMATION` record of
+    // `total` initialized bytes for the call.
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle() as HANDLE,
+            &mut iosb,
+            base as *const std::ffi::c_void,
+            total as u32,
+            FileRenameInformation,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdBothDirEntryHeader {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
+    short_name_length: i8,
+    short_name: [u16; 12],
+    file_id: i64,
+}
+
+const _: () = {
+    const HEADER_BYTES: usize = std::mem::size_of::<IdBothDirEntryHeader>();
+    assert!(HEADER_BYTES == std::mem::offset_of!(FILE_ID_BOTH_DIR_INFORMATION, FileName));
+    assert!(
+        std::mem::offset_of!(IdBothDirEntryHeader, last_write_time)
+            == std::mem::offset_of!(FILE_ID_BOTH_DIR_INFORMATION, LastWriteTime)
+    );
+    assert!(
+        std::mem::offset_of!(IdBothDirEntryHeader, file_attributes)
+            == std::mem::offset_of!(FILE_ID_BOTH_DIR_INFORMATION, FileAttributes)
+    );
+    assert!(
+        std::mem::offset_of!(IdBothDirEntryHeader, file_name_length)
+            == std::mem::offset_of!(FILE_ID_BOTH_DIR_INFORMATION, FileNameLength)
+    );
+};
+
+struct RelativeDirEntry {
+    name: String,
+    attributes: u32,
+    last_write_time: i64,
+}
+
+/// Lists entries relative to a pinned directory handle without re-resolving
+/// a path. Only names/attributes/timestamps are needed by recovery.
+fn list_relative_entries(dir: &std::fs::File) -> std::io::Result<Vec<RelativeDirEntry>> {
+    const HEADER_BYTES: usize = std::mem::size_of::<IdBothDirEntryHeader>();
+    let mut entries = Vec::new();
+    let mut buf = vec![0u64; 8192];
+    let capacity = buf.len() * std::mem::size_of::<u64>();
+    let mut restart = true;
+    loop {
+        // SAFETY: IO_STATUS_BLOCK is a plain C struct of integers/pointers for
+        // which all-zero is a valid initial value.
+        let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir` is a live directory handle; the mutable output buffer
+        // and `iosb` outlive the call, and the length matches `buf`.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                dir.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null(),
+                &mut iosb,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                capacity as u32,
+                FileIdBothDirectoryInformation,
+                false,
+                std::ptr::null(),
+                restart,
+            )
+        };
+        restart = false;
+        if status < 0 {
+            if status == STATUS_NO_MORE_FILES {
+                break;
+            }
+            return Err(nt_error(status));
+        }
+        let info_bytes = iosb.Information;
+        if info_bytes == 0 || info_bytes > capacity {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid directory query size",
+            ));
+        }
+        let bytes = buf.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        while offset < info_bytes {
+            if offset
+                .checked_add(HEADER_BYTES)
+                .is_none_or(|end| end > info_bytes)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated directory entry header",
+                ));
+            }
+            // SAFETY: the bounds check above proves the whole header lies
+            // inside the kernel-initialized output buffer; unaligned read is
+            // required because entry offsets are only 8-byte aligned.
+            let header =
+                unsafe { (bytes.add(offset) as *const IdBothDirEntryHeader).read_unaligned() };
+            let next = header.next_entry_offset as usize;
+            let name_bytes = header.file_name_length as usize;
+            let name_offset = offset + HEADER_BYTES;
+            if !name_bytes.is_multiple_of(2)
+                || name_offset
+                    .checked_add(name_bytes)
+                    .is_none_or(|end| end > info_bytes)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed directory entry",
+                ));
+            }
+            // SAFETY: the bounds check above proves the UTF-16 name bytes lie
+            // inside the kernel-initialized output buffer.
+            let name_wide = unsafe {
+                std::slice::from_raw_parts(bytes.add(name_offset) as *const u16, name_bytes / 2)
+            };
+            entries.push(RelativeDirEntry {
+                name: String::from_utf16_lossy(name_wide),
+                attributes: header.file_attributes,
+                last_write_time: header.last_write_time,
+            });
+            if next == 0 {
+                break;
+            }
+            if next < HEADER_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed directory entry offset",
+                ));
+            }
+            let next_offset = offset.checked_add(next).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "directory offset overflow")
+            })?;
+            if next_offset
+                .checked_add(HEADER_BYTES)
+                .is_none_or(|end| end > info_bytes)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "directory entry offset past buffer",
+                ));
+            }
+            offset = next_offset;
+        }
+    }
+    Ok(entries)
+}
+
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     // sha2 0.11 returns a hybrid-array without LowerHex; encode manually so
@@ -396,7 +810,7 @@ fn recover_module_backups_once() {
     MODULE_RECOVERY_ONCE.call_once(|| {
         match ModulesDir::open() {
             Ok(dir) => {
-                if let Err(e) = recover_module_backups(dir.path()) {
+                if let Err(e) = recover_module_backups(dir.handle()) {
                     warn!("module crash recovery failed: {e}");
                 }
             }
@@ -806,36 +1220,44 @@ fn extract_staged_zip_inner(
     {
         return Err("extraction directory is a reparse point".to_string());
     }
+    let (extract_handle, extract_volume, extract_index) =
+        open_plain_dir(&extract).map_err(|e| format!("cannot pin extraction directory: {e}"))?;
+    ModulesDir::verify_pinned(&extract, &extract_handle, extract_volume, extract_index)?;
     validate_staging(&extract)?;
 
     // 4a. PawnIO verifies each module signature when loaded. Do that before
     // replacing the old set, so a bad/unsigned upstream release cannot brick
     // an otherwise working installation.
-    verify_staged_modules(&extract)?;
+    verify_staged_modules(&extract_handle)?;
 
     // 4. Require the expected bins as regular files. PawnIO verifies each
     // module signature when the blob is loaded.
     for name in REQUIRED_MODULES {
-        let src = extract.join(name);
-        let meta =
-            std::fs::symlink_metadata(&src).map_err(|_| format!("archive missing {}", name))?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(format!("archive missing {}", name));
-        }
+        open_regular_relative(
+            &extract_handle,
+            name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+        .map_err(|_| format!("archive missing {}", name))?;
     }
 
     // 5. Promote with backups so a failed replace never destroys the old set.
     // Re-check the destination after the (possibly long) download; the
-    // no-delete handles held by `dir` keep the path pinned.
+    // no-delete handles held by `dir` keep the path pinned, and every child
+    // operation below is relative to the pinned handles, never re-resolved
+    // from a pathname.
     dir.verify_same()?;
-    promote_modules(&extract, dir.path())?;
+    promote_modules(&extract_handle, dir.handle())?;
     invalidate_blob_cache();
     Ok(())
 }
 
 /// Loads each staged module through PawnIO before promotion. PawnIO performs
 /// the signature check; an error leaves the existing modules untouched.
-fn verify_staged_modules(dir: &std::path::Path) -> Result<(), String> {
+fn verify_staged_modules(dir: &std::fs::File) -> Result<(), String> {
+    use std::io::Read;
+
     if !super::ffi::is_pawnio_installed() {
         tracing::warn!(
             "PawnIO is not installed; skipping module signature precheck before promotion"
@@ -851,8 +1273,16 @@ fn verify_staged_modules(dir: &std::path::Path) -> Result<(), String> {
         &REQUIRED_MODULES[..2]
     };
     for name in names {
-        let blob =
-            std::fs::read(dir.join(name)).map_err(|e| format!("cannot read staged {name}: {e}"))?;
+        let mut file = open_regular_relative(
+            dir,
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ,
+        )
+        .map_err(|e| format!("cannot read staged {name}: {e}"))?;
+        let mut blob = Vec::new();
+        file.read_to_end(&mut blob)
+            .map_err(|e| format!("cannot read staged {name}: {e}"))?;
         super::ffi::open_handle(&blob)
             .map_err(|e| format!("{name} failed signature verification: {e}"))?;
     }
@@ -863,109 +1293,130 @@ fn verify_staged_modules(dir: &std::path::Path) -> Result<(), String> {
 ///
 /// Old files are renamed to `.bak-<nonce>` before any new file is installed.
 /// If any copy or rename fails, installed files are removed and the backups
-/// are restored. This avoids the previous partial-promote state where a
+/// are restored. All child I/O is relative to the pinned source/destination
+/// directory handles, so a pathname swap after verification cannot redirect
+/// the promotion. This avoids the previous partial-promote state where a
 /// failure on the second/third file left a mixed module set.
-fn promote_modules(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+fn promote_modules(src: &std::fs::File, dst: &std::fs::File) -> Result<(), String> {
     let nonce = format!(
         "{}-{}",
         std::process::id(),
         PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let mut backups: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut backups: Vec<(String, String)> = Vec::new();
     for name in REQUIRED_MODULES {
-        let target = dst.join(name);
-        if target.exists() {
-            let backup = dst.join(format!("{name}.bak-{nonce}"));
-            if let Err(e) = std::fs::rename(&target, &backup) {
-                restore_backups(&backups);
+        let backup = format!("{name}.bak-{nonce}");
+        match open_relative_for_rename(dst, name) {
+            Ok(target) => {
+                if let Err(e) = rename_relative_handle(&target, dst, &backup) {
+                    drop(target);
+                    restore_backups(dst, &backups);
+                    return Err(format!("failed to back up {name}: {e}"));
+                }
+                drop(target);
+                backups.push((name.to_string(), backup));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                restore_backups(dst, &backups);
                 return Err(format!("failed to back up {name}: {e}"));
             }
-            backups.push((target, backup));
         }
     }
 
-    let mut installed: Vec<std::path::PathBuf> = Vec::new();
+    let mut installed: Vec<String> = Vec::new();
     for name in REQUIRED_MODULES {
-        let source = src.join(name);
-        match std::fs::metadata(&source) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => {}
-            Ok(_) => {
-                rollback_promote(&installed, &backups);
-                return Err(format!("staged {name} is empty or not a file"));
-            }
-            Err(e) => {
-                rollback_promote(&installed, &backups);
-                return Err(format!("staged {name} is unavailable: {e}"));
-            }
-        }
-        let target = dst.join(name);
-        // Prefer a rename from the private staging tree: it replaces the
-        // destination directory entry without following a pre-created
-        // hardlink/symlink. Different-volume AppData needs a copy fallback.
-        let result = match std::fs::rename(&source, &target) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(17) => copy_new_module(&source, &target, &nonce),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            rollback_promote(&installed, &backups);
+        if let Err(e) = promote_one(src, name, dst, &nonce) {
+            rollback_promote(dst, &installed, &backups);
             return Err(format!("failed to promote {name}: {e}"));
         }
-        installed.push(target);
+        installed.push(name.to_string());
     }
 
-    for (_, backup) in backups {
-        if let Err(e) = std::fs::remove_file(&backup) {
+    for (_, backup) in &backups {
+        if let Err(e) = remove_relative_entry(dst, backup) {
             // The new set is already installed; a leftover backup is cleaned
             // up by recover_module_backups(), which keeps a complete set.
-            warn!("failed to remove module backup {}: {e}", backup.display());
+            warn!("failed to remove module backup {backup}: {e}");
         }
     }
     Ok(())
 }
 
-/// Cross-volume fallback. The temporary file is created with `create_new`, so
-/// a predictable `.new-*` hardlink planted in the user-writable modules folder
-/// cannot redirect the elevated write; the no-share-write handle also keeps a
-/// same-user writer out until the copy is complete.
-fn copy_new_module(
-    source: &std::path::Path,
-    target: &std::path::Path,
+fn promote_one(
+    src: &std::fs::File,
+    name: &str,
+    dst: &std::fs::File,
     nonce: &str,
 ) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut source = open_regular_relative(
+        src,
+        name,
+        DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )?;
+    let info = handle_info(&source)?;
+    if info_len(&info) == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged module is empty",
+        ));
+    }
+    // Prefer a rename from the private staging tree: it replaces the
+    // destination directory entry without following a pre-created
+    // hardlink/symlink. Different-volume AppData needs a copy fallback.
+    match rename_relative_handle(&source, dst, name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(17) => copy_new_module(&mut source, dst, name, nonce),
+        Err(e) => Err(e),
+    }
+}
 
-    let mut input = std::fs::File::open(source)?;
-    let base = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("module");
+/// Cross-volume fallback. The temporary file is created relative to the
+/// pinned destination handle with `FILE_CREATE`, so a predictable `.new-*`
+/// hardlink planted in the user-writable modules folder cannot redirect the
+/// elevated write. The temp handle is renamed to the target while still open
+/// (no delete/write sharing), so the name cannot be swapped between close and
+/// rename.
+fn copy_new_module(
+    source: &mut std::fs::File,
+    dest_dir: &std::fs::File,
+    target_name: &str,
+    nonce: &str,
+) -> std::io::Result<()> {
     for attempt in 0..8 {
-        let temporary = target.with_file_name(format!("{base}.new-{nonce}-{attempt}"));
-        let mut output = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&temporary)
-        {
+        let temporary = format!("{target_name}.new-{nonce}-{attempt}");
+        let mut output = match relative_open(
+            dest_dir,
+            &temporary,
+            DELETE | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_ATTRIBUTE_NORMAL,
+        ) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || matches!(e.raw_os_error(), Some(80 | 183)) =>
+            {
+                continue;
+            }
             Err(e) => return Err(e),
         };
-        let written = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-        drop(output);
+        let written = std::io::copy(source, &mut output).and_then(|_| output.sync_all());
         if let Err(e) = written {
-            let _ = std::fs::remove_file(&temporary);
+            let _ = mark_delete(&output);
+            drop(output);
             return Err(e);
         }
-        match std::fs::rename(&temporary, target) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(e);
-            }
+        if let Err(e) = rename_relative_handle(&output, dest_dir, target_name) {
+            let _ = mark_delete(&output);
+            drop(output);
+            return Err(e);
         }
+        drop(output);
+        return Ok(());
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -973,19 +1424,18 @@ fn copy_new_module(
     ))
 }
 
-fn rollback_promote(
-    installed: &[std::path::PathBuf],
-    backups: &[(std::path::PathBuf, std::path::PathBuf)],
-) {
-    for path in installed.iter().rev() {
-        let _ = std::fs::remove_file(path);
+fn rollback_promote(dir: &std::fs::File, installed: &[String], backups: &[(String, String)]) {
+    for name in installed.iter().rev() {
+        let _ = remove_relative_entry(dir, name);
     }
-    restore_backups(backups);
+    restore_backups(dir, backups);
 }
 
-fn restore_backups(backups: &[(std::path::PathBuf, std::path::PathBuf)]) {
+fn restore_backups(dir: &std::fs::File, backups: &[(String, String)]) {
     for (target, backup) in backups.iter().rev() {
-        let _ = std::fs::rename(backup, target);
+        if let Ok(file) = open_relative_for_rename(dir, backup) {
+            let _ = rename_relative_handle(&file, dir, target);
+        }
     }
 }
 
@@ -994,42 +1444,39 @@ fn restore_backups(backups: &[(std::path::PathBuf, std::path::PathBuf)]) {
 /// When all required modules are already present as non-empty regular files,
 /// the promotion finished: stale `.bak-*` files are discarded and the new set
 /// is kept. Otherwise the old set is restored from the newest backup for each
-/// module and abandoned `.new-*` files are dropped.
+/// module and abandoned `.new-*` files are dropped. Enumeration, metadata
+/// checks, renames and cleanup all stay relative to the pinned directory
+/// handle.
 ///
 /// `promote_modules` normally rolls back on handled errors. This covers the
 /// harder case where the process dies after the old files were renamed but
 /// before the new set was installed, and the cleanup case where backups
 /// survived a completed promotion.
-fn recover_module_backups(dir: &Path) -> Result<(), String> {
-    let entries = match std::fs::read_dir(dir) {
+fn recover_module_backups(dir: &std::fs::File) -> Result<(), String> {
+    let entries = match list_relative_entries(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("read modules directory failed: {e}")),
     };
-    let mut backups: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
-    let mut temporaries: Vec<PathBuf> = Vec::new();
+    let mut backups: Vec<(String, String, i64)> = Vec::new();
+    let mut temporaries: Vec<String> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| format!("read modules entry failed: {e}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
         for module in REQUIRED_MODULES {
-            if name.starts_with(&format!("{module}.bak-")) {
-                let path = entry.path();
-                match std::fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_file() => {
-                        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                        backups.push((module.to_string(), path, modified));
-                    }
-                    Ok(_) => {
-                        warn!("ignoring non-file module backup {}", path.display());
-                    }
-                    Err(e) => {
-                        warn!("cannot inspect module backup {}: {e}", path.display());
-                    }
+            if entry.name.starts_with(&format!("{module}.bak-")) {
+                if entry.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                {
+                    backups.push((
+                        module.to_string(),
+                        entry.name.clone(),
+                        entry.last_write_time,
+                    ));
+                } else {
+                    warn!("ignoring non-file module backup {}", entry.name);
                 }
                 break;
             }
-            if name.starts_with(&format!("{module}.new-")) {
-                temporaries.push(entry.path());
+            if entry.name.starts_with(&format!("{module}.new-")) {
+                temporaries.push(entry.name.clone());
                 break;
             }
         }
@@ -1042,40 +1489,40 @@ fn recover_module_backups(dir: &Path) -> Result<(), String> {
     // backup cleanup must not roll the upgraded set back or leave only some
     // modules old (a mixed set).
     let complete = REQUIRED_MODULES.iter().all(|module| {
-        std::fs::symlink_metadata(dir.join(module))
-            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        open_regular_relative(
+            dir,
+            module,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+        .ok()
+        .and_then(|file| handle_info(&file).ok())
+        .is_some_and(|info| info_len(&info) > 0)
     });
     if complete {
         let mut first_error = None;
         for (_, backup, _) in &backups {
-            if let Err(e) = std::fs::remove_file(backup) {
-                warn!(
-                    "cannot remove stale module backup {}: {e}",
-                    backup.display()
-                );
+            if let Err(e) = remove_relative_entry(dir, backup) {
+                warn!("cannot remove stale module backup {backup}: {e}");
                 first_error.get_or_insert_with(|| {
-                    format!(
-                        "cannot remove stale module backup {}: {e}",
-                        backup.display()
-                    )
+                    format!("cannot remove stale module backup {backup}: {e}")
                 });
             }
         }
-        for temporary in temporaries {
-            let _ = std::fs::remove_file(temporary);
+        for temporary in &temporaries {
+            let _ = remove_relative_entry(dir, temporary);
         }
         if let Some(e) = first_error {
             return Err(e);
         }
         tracing::warn!(
-            "discarded stale module backups in {}; kept the complete module set",
-            dir.display()
+            "discarded stale module backups in modules directory; kept the complete module set"
         );
         return Ok(());
     }
 
     for module in REQUIRED_MODULES {
-        let mut candidates: Vec<&(String, PathBuf, std::time::SystemTime)> = backups
+        let mut candidates: Vec<&(String, String, i64)> = backups
             .iter()
             .filter(|(name, _, _)| name == module)
             .collect();
@@ -1084,24 +1531,24 @@ fn recover_module_backups(dir: &Path) -> Result<(), String> {
         }
         candidates.sort_by_key(|(_, _, modified)| *modified);
         let (_, backup, _) = candidates.pop().expect("non-empty candidates");
-        let target = dir.join(module);
-        if std::fs::symlink_metadata(&target).is_ok() {
-            std::fs::remove_file(&target)
-                .map_err(|e| format!("cannot replace partial {module}: {e}"))?;
+        match remove_relative_entry(dir, module) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot replace partial {module}: {e}")),
         }
-        std::fs::rename(backup, &target)
+        let backup_file = open_relative_for_rename(dir, backup)
             .map_err(|e| format!("cannot restore {module} backup: {e}"))?;
+        rename_relative_handle(&backup_file, dir, module)
+            .map_err(|e| format!("cannot restore {module} backup: {e}"))?;
+        drop(backup_file);
         for (_, stale, _) in candidates {
-            let _ = std::fs::remove_file(stale);
+            let _ = remove_relative_entry(dir, stale);
         }
     }
-    for temporary in temporaries {
-        let _ = std::fs::remove_file(temporary);
+    for temporary in &temporaries {
+        let _ = remove_relative_entry(dir, temporary);
     }
-    tracing::warn!(
-        "recovered an interrupted module promotion in {}",
-        dir.display()
-    );
+    tracing::warn!("recovered an interrupted module promotion in modules directory");
     Ok(())
 }
 
@@ -1135,7 +1582,7 @@ fn pinned_modules_url() -> String {
 /// the blobs. PawnIO verifies the module signatures when they are loaded.
 pub fn download_and_extract_modules() -> Result<(), String> {
     let dir = ModulesDir::open()?;
-    if let Err(e) = recover_module_backups(dir.path()) {
+    if let Err(e) = recover_module_backups(dir.handle()) {
         warn!("module crash recovery failed: {e}");
     }
 
@@ -1236,7 +1683,7 @@ pub fn download_and_extract_modules() -> Result<(), String> {
         return Err(format!("{} — {}", e, manual_download_hint()));
     }
     if let Some(tag) = tag_from_modules_url(&url) {
-        persist_local_modules_version(dir.path(), &tag);
+        persist_local_modules_version(&dir, &tag);
     }
 
     debug!(
@@ -1290,7 +1737,7 @@ fn try_curl_download(url: &str, dir: &ModulesDir, work: &StagingDir) -> Result<(
     if res.is_ok()
         && let Some(tag) = tag_from_modules_url(url)
     {
-        persist_local_modules_version(dir.path(), &tag);
+        persist_local_modules_version(dir, &tag);
     }
     res
 }
@@ -1394,6 +1841,172 @@ pub(super) fn load_ryzen_smu_blob() -> Result<Vec<u8>, &'static str> {
 mod tests {
     use super::*;
 
+    fn open_dir_handle(path: &Path) -> std::fs::File {
+        open_plain_dir(path).expect("open pinned test directory").0
+    }
+
+    /// Like `open_dir_handle`, but permits the directory itself to be renamed
+    /// so tests can prove child operations stay anchored to the handle.
+    fn open_movable_dir_handle(path: &Path) -> std::fs::File {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_TRAVERSE, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and live for the call; optional
+        // pointers are null and the returned handle is checked below.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE, "open movable test directory");
+        // SAFETY: `raw` is a valid handle returned by CreateFileW and is owned
+        // exclusively by the returned File.
+        unsafe { std::fs::File::from_raw_handle(raw) }
+    }
+
+    #[test]
+    fn promotion_anchors_to_pinned_handles_after_path_swap() {
+        let base = tempfile::tempdir().unwrap();
+        let src_path = base.path().join("src");
+        let dst_path = base.path().join("dst");
+        let moved_src = base.path().join("src-pinned");
+        let moved_dst = base.path().join("dst-pinned");
+        std::fs::create_dir(&src_path).unwrap();
+        std::fs::create_dir(&dst_path).unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(src_path.join(name), format!("new-{name}")).unwrap();
+            std::fs::write(dst_path.join(name), format!("old-{name}")).unwrap();
+        }
+        let src_handle = open_movable_dir_handle(&src_path);
+        let dst_handle = open_movable_dir_handle(&dst_path);
+
+        // Move the pinned directories away and put replacement directories
+        // at the original paths. Promotion must still read/write the pinned
+        // objects, never the replacement paths.
+        std::fs::rename(&src_path, &moved_src).unwrap();
+        std::fs::rename(&dst_path, &moved_dst).unwrap();
+        std::fs::create_dir(&src_path).unwrap();
+        std::fs::create_dir(&dst_path).unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(src_path.join(name), format!("decoy-src-{name}")).unwrap();
+            std::fs::write(dst_path.join(name), format!("decoy-dst-{name}")).unwrap();
+        }
+
+        promote_modules(&src_handle, &dst_handle).unwrap();
+
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                std::fs::read_to_string(moved_dst.join(name)).unwrap(),
+                format!("new-{name}")
+            );
+            assert_eq!(
+                std::fs::read_to_string(dst_path.join(name)).unwrap(),
+                format!("decoy-dst-{name}")
+            );
+            assert_eq!(
+                std::fs::read_to_string(src_path.join(name)).unwrap(),
+                format!("decoy-src-{name}")
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_anchors_to_pinned_handle_after_path_swap() {
+        let base = tempfile::tempdir().unwrap();
+        let dir_path = base.path().join("modules");
+        let moved = base.path().join("modules-pinned");
+        std::fs::create_dir(&dir_path).unwrap();
+        std::fs::write(dir_path.join(INTEL_MSR_FILE), "partial-new").unwrap();
+        std::fs::write(
+            dir_path.join(format!("{INTEL_MSR_FILE}.bak-test")),
+            "old-msr",
+        )
+        .unwrap();
+        let handle = open_movable_dir_handle(&dir_path);
+
+        std::fs::rename(&dir_path, &moved).unwrap();
+        std::fs::create_dir(&dir_path).unwrap();
+        std::fs::write(dir_path.join(INTEL_MSR_FILE), "decoy-msr").unwrap();
+
+        recover_module_backups(&handle).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(moved.join(INTEL_MSR_FILE)).unwrap(),
+            "old-msr"
+        );
+        assert!(!moved.join(format!("{INTEL_MSR_FILE}.bak-test")).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir_path.join(INTEL_MSR_FILE)).unwrap(),
+            "decoy-msr"
+        );
+    }
+
+    #[test]
+    fn relative_names_reject_traversal_and_invalid_components() {
+        let too_long = "x".repeat(256);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a\0b",
+            too_long.as_str(),
+        ] {
+            assert!(
+                relative_name_bytes(bad).is_err(),
+                "accepted invalid relative name {bad:?}"
+            );
+        }
+        for good in [INTEL_MSR_FILE, MODULES_VERSION_FILE, "module.bak-1"] {
+            assert!(
+                relative_name_bytes(good).is_ok(),
+                "rejected valid relative name {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn not_same_device_maps_to_copy_fallback_code() {
+        let err = nt_error(windows_sys::Win32::Foundation::STATUS_NOT_SAME_DEVICE);
+        assert_eq!(err.raw_os_error(), Some(17));
+    }
+
+    #[test]
+    fn persist_local_modules_version_replaces_marker_through_directory_handle() {
+        let base = tempfile::tempdir().unwrap();
+        let appdata = base.path().join("appdata");
+        let modules = appdata.join("framework-crate").join("modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        let dir = ModulesDir::open_at(modules.clone()).unwrap();
+        let marker = modules.join(MODULES_VERSION_FILE);
+        std::fs::write(&marker, "old\n").unwrap();
+
+        persist_local_modules_version(&dir, "v0.2.12");
+
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "v0.2.12\n");
+
+        // A directory planted at the marker name must not be removed or
+        // replaced; persistence fails closed while the directory stays intact.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        persist_local_modules_version(&dir, "v9.9");
+        assert!(marker.is_dir());
+    }
+
     #[test]
     fn promote_replaces_all_modules_without_leftovers() {
         let src = tempfile::tempdir().unwrap();
@@ -1402,7 +2015,9 @@ mod tests {
             std::fs::write(src.path().join(name), format!("new-{name}")).unwrap();
             std::fs::write(dst.path().join(name), format!("old-{name}")).unwrap();
         }
-        promote_modules(src.path(), dst.path()).unwrap();
+        let src_handle = open_plain_dir(src.path()).unwrap().0;
+        let dst_handle = open_plain_dir(dst.path()).unwrap().0;
+        promote_modules(&src_handle, &dst_handle).unwrap();
         for name in REQUIRED_MODULES {
             assert_eq!(
                 std::fs::read_to_string(dst.path().join(name)).unwrap(),
@@ -1431,7 +2046,9 @@ mod tests {
             format!("new-{INTEL_MSR_FILE}"),
         )
         .unwrap();
-        assert!(promote_modules(src.path(), dst.path()).is_err());
+        let src_handle = open_plain_dir(src.path()).unwrap().0;
+        let dst_handle = open_plain_dir(dst.path()).unwrap().0;
+        assert!(promote_modules(&src_handle, &dst_handle).is_err());
         for name in REQUIRED_MODULES {
             assert_eq!(
                 std::fs::read_to_string(dst.path().join(name)).unwrap(),
@@ -1480,7 +2097,9 @@ mod tests {
         )
         .unwrap();
 
-        copy_new_module(&source, &target, "test").unwrap();
+        let mut source = std::fs::File::open(&source).unwrap();
+        let dst_handle = open_plain_dir(dst.path()).unwrap().0;
+        copy_new_module(&mut source, &dst_handle, INTEL_MSR_FILE, "test").unwrap();
 
         assert_eq!(std::fs::read_to_string(&protected_file).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new-module");
@@ -1502,7 +2121,8 @@ mod tests {
         )
         .unwrap();
 
-        recover_module_backups(dir.path()).unwrap();
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(dir.path().join(INTEL_MSR_FILE)).unwrap(),
@@ -1533,7 +2153,8 @@ mod tests {
             .unwrap();
         }
 
-        recover_module_backups(dir.path()).unwrap();
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
 
         for name in REQUIRED_MODULES {
             assert_eq!(
@@ -1566,7 +2187,8 @@ mod tests {
         )
         .unwrap();
 
-        recover_module_backups(dir.path()).unwrap();
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
 
         for name in REQUIRED_MODULES {
             assert_eq!(
@@ -1597,7 +2219,8 @@ mod tests {
             std::fs::write(dir.path().join(name), format!("old-{name}")).unwrap();
         }
 
-        recover_module_backups(dir.path()).unwrap();
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(dir.path().join(INTEL_MSR_FILE)).unwrap(),

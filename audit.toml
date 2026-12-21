@@ -4,6 +4,13 @@
 # grace periods: an entry past its date must be re-justified or dropped.
 [advisories]
 ignore = [
+    # chrono 0.4.45, unmaintained (RUSTSEC-2026-0543). Transitive build
+    # dependency via pinned framework_lib 0.6.7 -> built 0.8.1; only used
+    # at build time and never linked into the shipped binary. Updating
+    # requires a framework_lib bump, which is a dependency policy change.
+    # No vulnerability is reported, only maintenance status. Review by
+    # 2027-04.
+    "RUSTSEC-2026-0543",
     # paste 1.0.15, unmaintained (RUSTSEC-2024-0436). Transitive via
     # wgpu's Metal backend (metal -> wgpu-hal -> wgpu -> iced_wgpu), i.e.
     # Apple-only. This app is Windows-only and never compiles that target;

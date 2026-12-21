@@ -16,8 +16,8 @@ use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
 };
 
 /// A private work directory plus the no-delete handle that protects it.
@@ -120,7 +120,10 @@ impl Drop for StagingDir {
 /// opened object really is a plain directory, and pins it with DELETE access so
 /// another process cannot rename or replace it while the handle is alive.
 pub(super) fn open_plain_dir(path: &Path) -> Result<(File, u32, u64), String> {
-    open_plain_dir_with_access(path, FILE_READ_ATTRIBUTES | DELETE)
+    open_plain_dir_with_access(
+        path,
+        FILE_READ_ATTRIBUTES | DELETE | FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE,
+    )
 }
 
 /// Read-only companion used to re-check that a path still resolves to the
