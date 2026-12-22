@@ -196,6 +196,10 @@ pub fn force_foreground_window(hwnd: isize) {
     let h = hwnd as *mut core::ffi::c_void;
     // Simulate Alt key press/release via SendInput with OS-provided INPUT
     // layout (a hand-rolled struct had the wrong size on x64).
+    // SAFETY: both INPUT records are fully initialized in the array and its
+    // own length/size are passed to SendInput; `h` is a window handle from
+    // this module's find/create helpers, and an invalid value only makes
+    // SetForegroundWindow fail.
     unsafe {
         let mut inputs = [
             INPUT {
@@ -285,6 +289,9 @@ pub fn show_request_message_id() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     *MSG.get_or_init(|| {
         let wide = to_wide("FrameworkCrateShow");
+        // SAFETY: `wide` is a NUL-terminated UTF-16 name buffer outliving
+        // the call; the returned id (0 on failure) is cached by the
+        // enclosing OnceLock.
         unsafe { RegisterWindowMessageW(wide.as_ptr()) }
     })
 }
@@ -292,6 +299,9 @@ pub fn show_request_message_id() -> u32 {
 /// Finds running instance's hidden tray window.
 pub fn find_tray_window() -> Option<isize> {
     let wide = to_wide(TRAY_WINDOW_CLASS);
+    // SAFETY: `wide` is a NUL-terminated class-name buffer outliving the
+    // call; null parent/child window arguments are documented as permitted;
+    // the returned hwnd is null-checked immediately below.
     let hwnd = unsafe {
         FindWindowExW(
             std::ptr::null_mut(),
@@ -329,6 +339,9 @@ pub fn taskbar_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     *MSG.get_or_init(|| {
         let wide = to_wide("TaskbarCreated");
+        // SAFETY: `wide` is a NUL-terminated UTF-16 name buffer outliving
+        // the call; the returned id (0 on failure) is cached by the
+        // enclosing OnceLock.
         unsafe { RegisterWindowMessageW(wide.as_ptr()) }
     })
 }
@@ -417,6 +430,9 @@ pub fn load_icon_from_bytes(data: &[u8]) -> Option<isize> {
         ) -> *mut core::ffi::c_void;
     }
 
+    // SAFETY: `owned` holds exactly `size` bytes of icon data - the bounds
+    // check above proved offset + size stays inside the source - and lives
+    // through the call; the returned HICON is null-checked below.
     let hicon = unsafe {
         CreateIconFromResourceEx(owned.as_mut_ptr(), size as u32, 1, 0x00030000, 0, 0, 0x0000)
     };
@@ -440,6 +456,9 @@ fn fill_tip(sz_tip: &mut [u16; 128], tip: &str) {
 
 /// Adds tray icon; SAFETY hwnd and HICON must be valid.
 pub fn shell_notify_add(hwnd: isize, icon: isize, tip: &str, callback_msg: u32) -> bool {
+    // SAFETY: NOTIFYICONDATAW is plain data, so the all-zero value is
+    // valid; every field consumed by the Shell_NotifyIconW call below is
+    // assigned before use.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd as *mut core::ffi::c_void;
@@ -453,7 +472,12 @@ pub fn shell_notify_add(hwnd: isize, icon: isize, tip: &str, callback_msg: u32) 
     if !added {
         // A previous instance killed by sign-out can leave a stale entry
         // under this uID that blocks NIM_ADD forever. Clear and retry once.
+        // SAFETY: `nid` is the same locally owned, fully sized struct as in
+        // the failed NIM_ADD above; NIM_DELETE only unregisters this
+        // hwnd/uID pair and tolerates a stale entry being absent.
         unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+        // SAFETY: same valid `nid` (hwnd, icon and tip all set), and the
+        // return value drives the error logging and retry result below.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
         if !added {
             tracing::error!(
@@ -468,6 +492,9 @@ pub fn shell_notify_add(hwnd: isize, icon: isize, tip: &str, callback_msg: u32) 
 
 /// Removes tray icon; SAFETY hwnd must match add handle.
 pub fn shell_notify_delete(hwnd: isize) -> bool {
+    // SAFETY: NOTIFYICONDATAW is plain data, so the all-zero value is
+    // valid; every field consumed by the Shell_NotifyIconW call below is
+    // assigned before use.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd as *mut core::ffi::c_void;
@@ -478,6 +505,9 @@ pub fn shell_notify_delete(hwnd: isize) -> bool {
 
 /// Rewrites the tray hover text; SAFETY hwnd must match add handle.
 pub fn shell_notify_modify_tip(hwnd: isize, tip: &str) -> bool {
+    // SAFETY: NOTIFYICONDATAW is plain data, so the all-zero value is
+    // valid; every field consumed by the Shell_NotifyIconW call below is
+    // assigned before use.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd as *mut core::ffi::c_void;
@@ -565,8 +595,13 @@ mod tests {
     }
 
     fn placement_of(hwnd: *mut core::ffi::c_void) -> WINDOWPLACEMENT {
+        // SAFETY: WINDOWPLACEMENT is plain data, so the zeroed value is a
+        // valid start; `length` is stamped on the next line before use.
         let mut p = unsafe { std::mem::zeroed::<WINDOWPLACEMENT>() };
         p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        // SAFETY: hwnd is a window handle created by the test below and
+        // `p` is a local struct with length set that outlives the call; the
+        // return code is asserted right after.
         let rc = unsafe { GetWindowPlacement(hwnd, &mut p) };
         assert_ne!(
             rc,
@@ -579,6 +614,11 @@ mod tests {
 
     #[test]
     fn parking_moves_window_offscreen_and_restores() {
+        // SAFETY: `class` is a NUL-terminated buffer for the registered
+        // STATIC class and lives until the block's end; null menu/instance/
+        // parameter arguments are permitted for a top-level window; the
+        // handle is asserted non-null right below and stays live (single
+        // DestroyWindow at the block's end) for every call in between.
         unsafe {
             let class = to_wide("STATIC");
             let hwnd = CreateWindowExW(

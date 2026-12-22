@@ -37,6 +37,10 @@ pub(super) struct PawnioHandle {
 impl Drop for PawnioHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: open_handle only stores a handle after pawnio_open
+            // returned it non-null, and pairs it with the close_fn from the
+            // same DLL; drop runs once per handle value, so pawnio_close is
+            // invoked exactly once on a live handle.
             unsafe { (self.close_fn)(self.handle) };
         }
     }
@@ -60,6 +64,9 @@ fn known_program_files() -> Option<std::path::PathBuf> {
     const CSIDL_PROGRAM_FILES: i32 = 0x0026;
     const MAX_PATH: usize = 260;
     let mut buf = [0u16; MAX_PATH];
+    // SAFETY: buf is the caller-owned MAX_PATH-worth buffer the API is
+    // documented to write into; null owner/token fields are permitted; ok
+    // is checked below before buf is read as a string.
     let ok = unsafe {
         SHGetFolderPathW(
             std::ptr::null_mut(),
@@ -459,6 +466,9 @@ fn fetch_pawnio_version_from_dll() -> Option<String> {
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: every pointer below derives from buffers owned by this scope
+    // (`path`/`root` NUL-terminated, `buf` sized from the size query), and
+    // each call's return code gates the next use of its outputs.
     unsafe {
         let mut dummy: u32 = 0;
         let size = GetFileVersionInfoSizeW(path.as_ptr(), &mut dummy);
@@ -824,6 +834,9 @@ fn init_dll_fns() -> Result<(), &'static str> {
     // Restrict DLL search to the DLL's own directory + System32 to prevent side-loading.
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x00000100;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800;
+    // SAFETY: `wide` is the NUL-terminated path that verify_dll_path just
+    // accepted; a null file handle is required for this flag set, and the
+    // search flags bound the load; null (failure) is handled below.
     let dll = unsafe {
         LoadLibraryExW(
             wide.as_ptr(),
@@ -835,6 +848,11 @@ fn init_dll_fns() -> Result<(), &'static str> {
         return Err("PawnIO not installed");
     }
 
+    // SAFETY: `dll` is non-null (checked above), so GetProcAddress either
+    // yields an address in this module or None (each miss frees the module
+    // and returns early); the transmutes are sound because the const
+    // assertions below pin FARPROC's size to each Pawnio* fn-pointer type,
+    // whose signatures mirror the PawnIOLib C ABI (see the type aliases).
     unsafe {
         // Transmute FARPROC safely with size assertions for each target type.
         const _: () = assert!(
@@ -910,6 +928,9 @@ pub(super) fn open_handle(blob: &[u8]) -> Result<PawnioHandle, &'static str> {
 
     let mut handle: HANDLE = std::ptr::null_mut();
     let open = DLL_OPEN.lock().ok_or("PawnIO DLL not initialized")?;
+    // SAFETY: `open` is the pawnio_open entry of the verified loaded DLL and
+    // &mut handle is a local out pointer that outlives the call; both the
+    // HRESULT and the written handle are checked immediately below.
     let hr = unsafe { open(&mut handle) };
     if hr < 0 || handle.is_null() {
         warn!("pawnio_open returned hr=0x{:X} handle={:?}", hr, handle);
@@ -917,10 +938,17 @@ pub(super) fn open_handle(blob: &[u8]) -> Result<PawnioHandle, &'static str> {
     }
 
     let load = DLL_LOAD.lock().ok_or("PawnIO DLL not initialized")?;
+    // SAFETY: `handle` is the non-null handle from pawnio_open above (the
+    // failure path returned), and `blob.as_ptr()`/`blob.len()` describe the
+    // same live slice; the HRESULT is checked right below, and the failure
+    // branch closes the handle so it is never leaked or double-closed.
     let hr = unsafe { load(handle, blob.as_ptr(), blob.len()) };
     if hr < 0 {
         warn!("pawnio_load returned hr=0x{:X}", hr);
         let close = DLL_CLOSE.lock().ok_or("PawnIO DLL not initialized")?;
+        // SAFETY: `handle` was opened above and never wrapped in a
+        // PawnioHandle on this failure path, so this is the single close of
+        // a handle still uniquely owned here.
         unsafe { close(handle) };
         if hr as u32 == 0xC000_0428 {
             return Err("PawnIO rejected the module signature");
@@ -963,6 +991,11 @@ pub(super) fn exec_ioctl(
     let name_c = CString::new(name).map_err(|_| IoctlFailure::Failed)?;
     let mut return_size: usize = 0;
 
+    // SAFETY: exec_fn came from the same DLL that minted handle.handle, and
+    // name_c is a NUL-terminated CString; input/output pointers stay valid
+    // for the call and their lengths are the slices' own; the HRESULT and
+    // the written byte count are gated below so a short write is never
+    // treated as valid output.
     let hr = unsafe {
         (handle.exec_fn)(
             handle.handle,

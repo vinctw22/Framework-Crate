@@ -126,6 +126,8 @@ fn log_file_is_plain(path: &Path) -> Result<bool, String> {
     }
     // SAFETY: handle came from CreateFileW; File closes it.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data, so the all-zero
+    // value is valid until the query below fills it in.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: live handle and a correctly sized out-parameter.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -238,6 +240,8 @@ fn app_process_running() -> Result<bool, String> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: PROCESSENTRY32W is plain data, so the all-zero value is valid;
+    // dwSize is stamped immediately below before the first enumeration call.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut result = Ok(false);
@@ -245,6 +249,9 @@ fn app_process_running() -> Result<bool, String> {
     let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     loop {
         if !has_entry {
+            // SAFETY: GetLastError read immediately after Process32FirstW /
+            // Process32NextW returned FALSE, while the error is still the
+            // enumeration's own.
             let err = unsafe { GetLastError() };
             if err != ERROR_NO_MORE_FILES {
                 result = Err(format!(

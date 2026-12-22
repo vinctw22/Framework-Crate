@@ -138,6 +138,9 @@ impl Drop for SingleInstanceGuard {
         if self._handle.is_null() {
             return;
         }
+        // SAFETY: _handle is only stored after the successful, non-null
+        // CreateMutexW in acquire(); drop runs once per guard, so the owned
+        // mutex handle is closed exactly once.
         unsafe {
             CloseHandle(self._handle);
         }
@@ -158,13 +161,15 @@ impl SingleInstanceGuard {
         // SAFETY: Null-terminated UTF-16 name; non-null handle with ERROR_ALREADY_EXISTS means owned.
         let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
         if handle.is_null() {
-            // SAFETY: null handle, nothing to close.
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: GetLastError immediately after CreateMutexW.
         let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         if exists {
             // Close handle to existing mutex; owning instance keeps it alive.
+            // SAFETY: handle is the live mutex handle from CreateMutexW
+            // above and this path never stores it, so this single close is
+            // all that ever happens to it.
             unsafe {
                 CloseHandle(handle);
             }
@@ -506,8 +511,10 @@ fn build_task_xml(command: &str, args: &str, user_id: &str) -> String {
 /// message instead of the localized schtasks "access denied" text.
 pub fn is_elevated() -> bool {
     const TOKEN_QUERY: u32 = 0x0008;
-    // SAFETY: pseudo-handle is always valid; the token handle is closed below.
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess yields the always-valid process
+    // pseudo-handle, and the token OpenProcessToken writes here is closed
+    // before this function returns.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return false;
     }
@@ -539,13 +546,17 @@ fn current_user_id() -> Result<String, String> {
     use windows_sys::core::{PCWSTR, PWSTR};
 
     const TOKEN_QUERY: u32 = 0x0008;
-    // SAFETY: pseudo-handle is always valid; the token handle is closed below.
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess yields the always-valid process
+    // pseudo-handle, and the token OpenProcessToken writes here is closed
+    // on every return path below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err("cannot open process token for startup task".to_string());
     }
     // Size query first: expected to fail with ERROR_INSUFFICIENT_BUFFER.
     let mut len: u32 = 0;
+    // SAFETY: token is live (opened above); a null buffer with size 0 is
+    // the documented query form and only &mut len is written here.
     unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len) };
     if len == 0 {
         // SAFETY: token was opened above and is not used afterwards.
@@ -714,6 +725,8 @@ pub(crate) fn create_protected_directory(
     enable_restore_privilege()?;
     let mut admin_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut admin_len = admin_sid.len() as u32;
+    // SAFETY: `admin_sid` is SECURITY_MAX_SID_SIZE bytes and admin_len is
+    // passed as that size's in/out parameter; failures return right below.
     if unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
@@ -727,6 +740,8 @@ pub(crate) fn create_protected_directory(
     }
     let mut system_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut system_len = system_sid.len() as u32;
+    // SAFETY: `system_sid` is SECURITY_MAX_SID_SIZE bytes and system_len
+    // is its in/out size parameter; failures return right below.
     if unsafe {
         CreateWellKnownSid(
             WinLocalSystemSid,
@@ -741,6 +756,8 @@ pub(crate) fn create_protected_directory(
     let mut users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     if users_read {
         let mut users_len = users_sid.len() as u32;
+        // SAFETY: `users_sid` is SECURITY_MAX_SID_SIZE bytes and users_len
+        // is its in/out size parameter; failures return right below.
         if unsafe {
             CreateWellKnownSid(
                 WinBuiltinUsersSid,
@@ -756,6 +773,8 @@ pub(crate) fn create_protected_directory(
 
     let mut acl_buf = [0u32; 64];
     let acl = acl_buf.as_mut_ptr() as *mut ACL;
+    // SAFETY: `acl` points into acl_buf and the size passed is that very
+    // buffer's byte size; InitializeAcl only writes the ACL header there.
     if unsafe { InitializeAcl(acl, std::mem::size_of_val(&acl_buf) as u32, ACL_REVISION) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -768,11 +787,15 @@ pub(crate) fn create_protected_directory(
         NO_INHERITANCE
     };
     for sid in [admin_sid.as_ptr() as PSID, system_sid.as_ptr() as PSID] {
+        // SAFETY: acl is the freshly initialized ACL and each sid comes
+        // from a successful CreateWellKnownSid earlier in this function.
         if unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, inheritance, GENERIC_ALL, sid) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
     if users_read
+        // SAFETY: same initialized acl; users_sid was filled by the
+        // successful CreateWellKnownSid guarded by this `users_read` test.
         && unsafe {
             AddAccessAllowedAceEx(
                 acl,
@@ -786,17 +809,27 @@ pub(crate) fn create_protected_directory(
         return Err(std::io::Error::last_os_error());
     }
 
+    // SAFETY: SECURITY_DESCRIPTOR is plain data, so the zeroed value is a
+    // valid placeholder until InitializeSecurityDescriptor fills it in.
     let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
     let sd_ptr = &mut sd as *mut SECURITY_DESCRIPTOR as PSECURITY_DESCRIPTOR;
+    // SAFETY: sd_ptr addresses the local descriptor and 1 is the only
+    // supported revision number.
     if unsafe { InitializeSecurityDescriptor(sd_ptr, 1) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: sd_ptr is the initialized descriptor and the owner sid came
+    // from the successful CreateWellKnownSid above.
     if unsafe { SetSecurityDescriptorOwner(sd_ptr, admin_sid.as_ptr() as PSID, 0) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: sd_ptr is initialized and acl holds the ACEs added above;
+    // acl_buf lives until the end of this function, past every use.
     if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl, 0) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: sd_ptr is the local initialized descriptor; the arguments
+    // only OR SE_DACL_PROTECTED into the control flags.
     if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -806,6 +839,9 @@ pub(crate) fn create_protected_directory(
         bInheritHandle: 0,
     };
     let wide: Vec<u16> = super::to_wide_path(path);
+    // SAFETY: `wide` is a NUL-terminated path and `sa` borrows the local
+    // descriptor, both alive across the call; the return code is branched
+    // on immediately below.
     let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
     if created != 0 {
         let file = open_protected_dir_handle(path)?;
@@ -825,6 +861,9 @@ pub(crate) fn create_protected_directory(
         // path and then calling SetNamedSecurityInfoW by path left a window
         // where a user-owned directory could be swapped for a junction.
         let file = open_protected_dir_handle(path)?;
+        // SAFETY: the handle is the live open_protected_dir_handle result;
+        // acl and admin_sid are the same objects built above and outlive
+        // the call; null audit/SACL arguments fit this security mask.
         let rc = unsafe {
             SetSecurityInfo(
                 file.as_raw_handle(),
@@ -865,6 +904,9 @@ fn open_protected_dir_handle(path: &std::path::Path) -> std::io::Result<std::fs:
     };
 
     let wide: Vec<u16> = super::to_wide_path(path);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path kept alive across
+    // the call; null security/template arguments are permitted here and
+    // INVALID_HANDLE_VALUE is handled immediately below.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -879,8 +921,14 @@ fn open_protected_dir_handle(path: &std::path::Path) -> std::io::Result<std::fs:
     if handle == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: handle was just validated against INVALID_HANDLE_VALUE;
+    // File takes unique ownership of it and closes it once on drop.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data, so the all-zero
+    // value is valid until the query below fills it in.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the raw handle is owned by `file` and `info` is a local
+    // struct outliving the call; failure returns immediately.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -909,6 +957,8 @@ fn task_file_owner_is_administrators_handle(file: &std::fs::File) -> std::io::Re
 
     let mut expected = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut expected_len = expected.len() as u32;
+    // SAFETY: `expected` is SECURITY_MAX_SID_SIZE bytes and expected_len
+    // is its in/out size parameter; failures return right below.
     if unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
@@ -922,6 +972,9 @@ fn task_file_owner_is_administrators_handle(file: &std::fs::File) -> std::io::Re
     }
     let mut owner: PSID = std::ptr::null_mut();
     let mut sd: PSID = std::ptr::null_mut();
+    // SAFETY: the handle is borrowed from `file` and the null out
+    // arguments only decline the DACL/SACL; rc and the written owner are
+    // checked below before either is used.
     let rc = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
@@ -936,6 +989,8 @@ fn task_file_owner_is_administrators_handle(file: &std::fs::File) -> std::io::Re
     };
     if rc != 0 || owner.is_null() {
         if !sd.is_null() {
+            // SAFETY: sd is non-null only when the security-info call just
+            // above allocated it; LocalFree is its documented release.
             unsafe { LocalFree(sd) };
         }
         return Err(if rc != 0 {
@@ -944,7 +999,11 @@ fn task_file_owner_is_administrators_handle(file: &std::fs::File) -> std::io::Re
             std::io::Error::other("protected directory owner SID missing")
         });
     }
+    // SAFETY: owner passed the null check above and both SIDs stay live:
+    // owner points into the descriptor that is freed only on the next line.
     let matches = unsafe { EqualSid(owner, expected.as_ptr() as PSID) } != 0;
+    // SAFETY: single release of the descriptor the security-info call
+    // allocated; owner pointed into it and is never read after this line.
     unsafe { LocalFree(sd) };
     Ok(matches)
 }
@@ -981,6 +1040,8 @@ fn enable_restore_privilege() -> std::io::Result<()> {
         SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess yields the always-valid process
+    // pseudo-handle; the token written here is closed before returning.
     if unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
@@ -996,6 +1057,8 @@ fn enable_restore_privilege() -> std::io::Result<()> {
             LowPart: 0,
             HighPart: 0,
         };
+        // SAFETY: a null system name selects the local system and `luid`
+        // is a local out-struct outliving the call; failure returns below.
         if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -1006,6 +1069,9 @@ fn enable_restore_privilege() -> std::io::Result<()> {
                 Attributes: SE_PRIVILEGE_ENABLED,
             }],
         };
+        // SAFETY: token is live inside this closure and `state` is a fully
+        // built TOKEN_PRIVILEGES value; the null previous-state arguments
+        // are permitted because no previous state is requested.
         if unsafe {
             AdjustTokenPrivileges(
                 token,
@@ -1019,12 +1085,16 @@ fn enable_restore_privilege() -> std::io::Result<()> {
         {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: read directly after AdjustTokenPrivileges succeeded, so
+        // this is that call's error slot (ERROR_NOT_ALL_ASSIGNED if any).
         let err = unsafe { GetLastError() };
         if err != 0 {
             return Err(std::io::Error::from_raw_os_error(err as i32));
         }
         Ok(())
     })();
+    // SAFETY: token was opened at the top of this function and the closure
+    // above never closes or moves it, so this is the token's only close.
     unsafe { CloseHandle(token) };
     result
 }
@@ -1037,6 +1107,8 @@ fn task_file_owner_is_administrators(path: &std::path::Path) -> std::io::Result<
     };
     let mut expected = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut expected_len = expected.len() as u32;
+    // SAFETY: `expected` is SECURITY_MAX_SID_SIZE bytes and expected_len
+    // is its in/out size parameter; failures return right below.
     if unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
@@ -1051,6 +1123,9 @@ fn task_file_owner_is_administrators(path: &std::path::Path) -> std::io::Result<
     let wide: Vec<u16> = super::to_wide_path(path);
     let mut owner: PSID = std::ptr::null_mut();
     let mut sd: PSID = std::ptr::null_mut();
+    // SAFETY: `wide` is a NUL-terminated path outliving the call and the
+    // null out arguments only decline the DACL/SACL; rc and owner are
+    // checked below before either is used.
     let rc = unsafe {
         GetNamedSecurityInfoW(
             wide.as_ptr(),
@@ -1065,6 +1140,8 @@ fn task_file_owner_is_administrators(path: &std::path::Path) -> std::io::Result<
     };
     if rc != 0 || owner.is_null() {
         if !sd.is_null() {
+            // SAFETY: sd is non-null only when the security-info call just
+            // above allocated it; LocalFree is its documented release.
             unsafe { LocalFree(sd) };
         }
         return Err(if rc != 0 {
@@ -1073,7 +1150,11 @@ fn task_file_owner_is_administrators(path: &std::path::Path) -> std::io::Result<
             std::io::Error::other("startup task xml owner SID missing")
         });
     }
+    // SAFETY: owner passed the null check above and both SIDs stay live:
+    // owner points into the descriptor that is freed only on the next line.
     let matches = unsafe { EqualSid(owner, expected.as_ptr() as PSID) } != 0;
+    // SAFETY: single release of the descriptor the security-info call
+    // allocated; owner pointed into it and is never read after this line.
     unsafe { LocalFree(sd) };
     Ok(matches)
 }
@@ -1097,6 +1178,8 @@ fn create_admin_only_task_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
     enable_restore_privilege()?;
     let mut admin_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut admin_len = admin_sid.len() as u32;
+    // SAFETY: `admin_sid` is SECURITY_MAX_SID_SIZE bytes and admin_len is
+    // passed as that size's in/out parameter; failures return right below.
     if unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
@@ -1110,6 +1193,8 @@ fn create_admin_only_task_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
     }
     let mut system_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut system_len = system_sid.len() as u32;
+    // SAFETY: `system_sid` is SECURITY_MAX_SID_SIZE bytes and system_len
+    // is its in/out size parameter; failures return right below.
     if unsafe {
         CreateWellKnownSid(
             WinLocalSystemSid,
@@ -1124,10 +1209,14 @@ fn create_admin_only_task_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
 
     let mut acl_buf = [0u32; 64];
     let acl = acl_buf.as_mut_ptr() as *mut ACL;
+    // SAFETY: `acl` points into acl_buf and the size passed is that very
+    // buffer's byte size; InitializeAcl only writes the ACL header there.
     if unsafe { InitializeAcl(acl, std::mem::size_of_val(&acl_buf) as u32, ACL_REVISION) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     for sid in [admin_sid.as_ptr() as PSID, system_sid.as_ptr() as PSID] {
+        // SAFETY: acl is the freshly initialized ACL and each sid comes
+        // from a successful CreateWellKnownSid earlier in this function.
         if unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, NO_INHERITANCE, GENERIC_ALL, sid) }
             == 0
         {
@@ -1136,6 +1225,9 @@ fn create_admin_only_task_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
     }
 
     let wide: Vec<u16> = super::to_wide_path(path);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path kept alive across
+    // the call; null security/template arguments are permitted here and
+    // INVALID_HANDLE_VALUE is handled immediately below.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -1150,7 +1242,11 @@ fn create_admin_only_task_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
     if handle == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: handle was just validated against INVALID_HANDLE_VALUE;
+    // File takes unique ownership of it and closes it once on drop.
     let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // SAFETY: the handle is the live File created just above, and acl and
+    // admin_sid outlive the call; null audit/SACL arguments fit this mask.
     let rc = unsafe {
         SetSecurityInfo(
             file.as_raw_handle(),
@@ -1631,6 +1727,10 @@ mod tests {
         // first and prove the result is unaffected.
         let prev_user = std::env::var_os("USERNAME");
         let prev_domain = std::env::var_os("USERDOMAIN");
+        // SAFETY: no in-process reader resolves the principal from these
+        // variables: current_user_id uses the token, never the env.
+        // std::env locks all access on Windows, and a concurrent spawn
+        // only inherits an env snapshot, so this poisoning cannot UB.
         unsafe {
             std::env::set_var("USERNAME", "spoofed-user-xyz");
             std::env::set_var("USERDOMAIN", "SPOOFED-DOMAIN-XYZ");
@@ -1643,6 +1743,10 @@ mod tests {
             !id.to_lowercase().contains("spoofed"),
             "principal must not trust env"
         );
+        // SAFETY: same keys and same reasoning as the poisoning above:
+        // no in-process reader resolves the principal from them, std::env
+        // locks all access on Windows, and spawns snapshot the env, so
+        // this restore cannot UB any concurrent code.
         unsafe {
             if let Some(v) = prev_user {
                 std::env::set_var("USERNAME", v);

@@ -83,6 +83,8 @@ pub fn notify_tray_thread() -> bool {
     for i in 0..2 {
         let hwnd = load_global_hwnd();
         if hwnd != 0 && crate::system_info::is_window(hwnd) {
+            // SAFETY: IsWindow just confirmed hwnd names a live window;
+            // PostMessageW is thread-safe and only enqueues there.
             let ok = unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     hwnd as *mut core::ffi::c_void,
@@ -105,6 +107,8 @@ pub fn notify_tray_thread() -> bool {
     if tid == 0 {
         return false;
     }
+    // SAFETY: tid was published by the tray thread before it was stored
+    // in TRAY_THREAD_ID; a failed post only loses one wake-up.
     let ok = unsafe { PostThreadMessageW(tid, WM_COMMAND_READY, 0, 0) != 0 };
     if !ok {
         // NOTE: Polled at 2 Hz while queue missing; debug to avoid log spam.
@@ -169,11 +173,15 @@ unsafe extern "system" fn tray_wnd_proc(
             // PostThreadMessageW (fails if queue not primed).
             let hwnd = TRAY_HWND.with(|h| h.get());
             if hwnd != 0 {
+                // SAFETY: hwnd is this pump thread's own tray window from
+                // TRAY_HWND; PostMessageW only enqueues a wake-up there.
                 if unsafe { PostMessageW(hwnd as *mut core::ffi::c_void, WM_COMMAND_READY, 0, 0) }
                     == 0
                 {
                     tracing::debug!("Tray menu re-post PostMessageW failed");
                 }
+                // SAFETY: TRAY_THREAD_ID names this process's tray thread;
+                // a failed post to it only loses one wake-up.
             } else if unsafe {
                 PostThreadMessageW(
                     TRAY_THREAD_ID.load(Ordering::Acquire),
@@ -230,6 +238,8 @@ unsafe extern "system" fn tray_wnd_proc(
         });
         return 0;
     }
+    // SAFETY: forwards this callback's own hwnd/msg/parameters untouched
+    // to the default window procedure, as every wndproc must.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -278,12 +288,17 @@ fn cleanup_and_exit(
         system_info::shell_notify_delete(tray_hwnd as isize);
     }
     if let Some(icon) = hicon {
+        // SAFETY: icon is the HICON this pump created once via
+        // CreateIconFromResourceEx; DestroyIcon frees it, and the handle
+        // is not touched again.
         unsafe {
-            // SAFETY: HICON from CreateIconFromResourceEx must be freed to avoid GDI leak.
             DestroyIcon(icon as *mut core::ffi::c_void);
         }
     }
     if !tray_hwnd.is_null() {
+        // SAFETY: tray_hwnd is this pump's own live window; unregister it
+        // from the session subsystem first, destroy it, and drop the class
+        // only when this pump still owns the global handle.
         unsafe {
             // Drop the WTS registration before the window goes away, or the
             // session subsystem keeps a dangling HWND reference until the
@@ -311,6 +326,8 @@ fn message_pump_loop(
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
     }
+    // SAFETY: GetCurrentThreadId is argument-less and always returns the
+    // id of the calling thread.
     let thread_id = unsafe { GetCurrentThreadId() };
     TRAY_THREAD_ID.store(thread_id, Ordering::Release);
 
@@ -339,6 +356,8 @@ fn message_pump_loop(
     // the reliable path.
     let mut wts_registered = false;
     for attempt in 0..2 {
+        // SAFETY: tray_hwnd is the window created above and still live;
+        // registering only subscribes it to session-change messages.
         if unsafe { WTSRegisterSessionNotification(tray_hwnd, NOTIFY_FOR_THIS_SESSION) } != 0 {
             wts_registered = true;
             break;
@@ -373,7 +392,11 @@ fn message_pump_loop(
 
     // NOTE: Primes queue so PostThreadMessageW can succeed.
     {
+        // SAFETY: MSG is plain data, so all-zero bytes are a valid value;
+        // GetMessageW overwrites it before any field is read.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: msg is a live MSG owned here; a null hwnd and zero
+        // filters select the whole message queue of this thread.
         let result = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if result == 0 || result == -1 {
             tracing::info!(
@@ -383,6 +406,8 @@ fn message_pump_loop(
             cleanup_and_exit(tray_icon_loaded, tray_hwnd, hicon, thread_id);
             return;
         }
+        // SAFETY: msg was just filled by GetMessageW for this thread, so
+        // translating and dispatching it is the documented pattern.
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -392,7 +417,11 @@ fn message_pump_loop(
     let _ = thread_ready_tx.send(());
 
     loop {
+        // SAFETY: MSG is plain data; the zeroed record is only storage
+        // until GetMessageW fills it on the next line.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: msg is writable and owned here; null hwnd with zero
+        // filters means the full queue of this thread.
         let result = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
 
         if result == 0 || result == -1 {
@@ -444,6 +473,9 @@ fn message_pump_loop(
             continue;
         }
 
+        // SAFETY: msg came from this thread's queue above, so handing it
+        // to TranslateMessage/DispatchMessageW runs only this thread's
+        // window procedures with a valid record.
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -452,6 +484,9 @@ fn message_pump_loop(
 }
 
 fn create_hidden_window() -> *mut core::ffi::c_void {
+    // SAFETY: the null-terminated class name outlives the calls, the
+    // wndproc matches the system ABI, and the returned HWND (or null) is
+    // handed straight to the caller.
     unsafe {
         let class_name: Vec<u16> = crate::system_info::to_wide("FrameworkControlTray");
         let h_instance = GetModuleHandleW(std::ptr::null());
@@ -508,11 +543,14 @@ fn create_hidden_window() -> *mut core::ffi::c_void {
 
 fn handle_tray_right_click(event_tx: &mpsc::Sender<TrayEvent>) {
     let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: point is a writable POINT and GetCursorPos only writes it.
     unsafe {
         GetCursorPos(&mut point);
     }
 
     let tray_hwnd = TRAY_HWND.with(|hwnd| hwnd.get());
+    // SAFETY: tray_hwnd is this pump thread's window handle; passing it
+    // to SetForegroundWindow at worst fails.
     unsafe {
         SetForegroundWindow(tray_hwnd as *mut core::ffi::c_void);
     }

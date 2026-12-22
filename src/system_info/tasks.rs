@@ -78,6 +78,8 @@ fn windows_dir() -> Result<PathBuf, String> {
     use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
     let mut buf = vec![0u16; 260];
+    // SAFETY: buf offers 260 writable UTF-16 units (MAX_PATH) and the
+    // length passed is exactly buf.len(); a zero return is handled below.
     let mut len = unsafe {
         // SAFETY: the buffer is valid for `buf.len()` UTF-16 units.
         GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
@@ -90,6 +92,8 @@ fn windows_dir() -> Result<PathBuf, String> {
     }
     if len as usize >= buf.len() {
         buf.resize(len as usize + 1, 0);
+        // SAFETY: the buffer was just resized to len+1, so it offers at
+        // least as many writable units as the length passed.
         len = unsafe {
             // SAFETY: the resized buffer is valid for `buf.len()` units.
             GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)

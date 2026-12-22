@@ -228,12 +228,15 @@ pub(crate) fn atomic_replace(
             .chain(std::iter::once(0))
             .collect();
 
-        // SAFETY: Paths are null-terminated UTF-16; tmp and dest share directory so replace is atomic. Use WRITE_THROUGH only when sync is required.
         let flags = if sync {
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
         } else {
             MOVEFILE_REPLACE_EXISTING
         };
+        // SAFETY: both buffers are NUL-terminated UTF-16 paths that outlive
+        // the call, and tmp and dest share a directory so the replace is
+        // atomic; the success flag is inspected immediately below and the
+        // fallback path takes over on failure.
         let success = unsafe { MoveFileExW(tmp_wide.as_ptr(), dest_wide.as_ptr(), flags) };
         if success != 0 {
             return Ok(());
@@ -505,6 +508,11 @@ mod tests {
         // debounced save and vice versa.
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: `_env_guard` at the top holds CONFIG_DIR_TEST_LOCK (see
+        // `paths.rs`) across the whole body, so no other test mutating
+        // this key runs here. std::env locks every access on Windows, so
+        // the lock-free App-test readers of config_path() cannot UB; they
+        // may observe this transient value, a known test-isolation gap.
         unsafe {
             std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path());
         }
@@ -536,6 +544,11 @@ mod tests {
         let loaded: Config = toml::from_str(&raw).unwrap();
         assert_eq!(loaded.fan.manual.as_ref().unwrap().duty_pct, 70);
 
+        // SAFETY: restores or removes only the key this test owned under
+        // CONFIG_DIR_TEST_LOCK, which `_env_guard` still holds here, so
+        // this stays ordered against every other mutator. Lock-free
+        // App-test readers cannot UB (std::env locks internally) but may
+        // observe the transient value: a test-isolation gap, not UB.
         unsafe {
             if let Some(v) = prev {
                 std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v);

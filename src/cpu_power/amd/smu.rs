@@ -29,6 +29,10 @@ impl Drop for AccessPciGuard {
         if self.0.is_null() {
             return;
         }
+        // SAFETY: the handle was created by CreateMutexW in
+        // acquire_access_pci and stored only in this guard; drop runs once
+        // and the null case returned above, so the mutex is released and
+        // closed exactly once on a live handle.
         unsafe {
             ReleaseMutex(self.0);
             CloseHandle(self.0);
@@ -39,14 +43,23 @@ impl Drop for AccessPciGuard {
 fn acquire_access_pci() -> Result<AccessPciGuard, String> {
     let name: Vec<u16> = "Global\\Access_PCI".encode_utf16().chain(Some(0)).collect();
     // Initially unowned: acquire through WaitForSingleObject below.
+    // SAFETY: `name` is a NUL-terminated UTF-16 literal buffer outliving the
+    // call; null security attributes are permitted; a null return (failure)
+    // is handled immediately below.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Err("cannot create Access_PCI mutex".to_string());
     }
     // WAIT_OBJECT_0 / WAIT_ABANDONED are success, WAIT_TIMEOUT is 0x102.
+    // SAFETY: handle is the live mutex from CreateMutexW above (null case
+    // returned already); waiting neither takes ownership nor invalidates it,
+    // and every match arm below either stores or closes it.
     match unsafe { WaitForSingleObject(handle, 1_000) } {
         0 | 0x80 => Ok(AccessPciGuard(handle)),
         _ => {
+            // SAFETY: this is the failing-wait path where the handle was
+            // never moved into AccessPciGuard, so closing it here is the
+            // single close for a handle this function created.
             unsafe {
                 CloseHandle(handle);
             }

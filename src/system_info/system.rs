@@ -125,6 +125,8 @@ pub fn os_version() -> String {
     let mut hkey: HKEY = std::ptr::null_mut();
     // Pin the 64-bit view: a 32-bit build would otherwise be redirected to
     // Wow6432Node and report the wrong system version.
+    // SAFETY: key_path is null-terminated and hkey is a writable HKEY out
+    // slot; the call writes hkey only when it reports success.
     let key_opened = unsafe {
         RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -142,6 +144,8 @@ pub fn os_version() -> String {
         let e = registry_query_value(hkey, edition_wide.as_ptr());
         let d = registry_query_value(hkey, display_wide.as_ptr());
         let u = registry_query_dword_from(hkey, ubr_wide.as_ptr());
+        // SAFETY: hkey was opened by RegOpenKeyExW above and is used no
+        // further; this closes it exactly once.
         unsafe { RegCloseKey(hkey) };
         (e, d, u)
     } else {
@@ -221,6 +225,8 @@ pub fn os_version() -> String {
 pub fn display_resolution() -> String {
     // SAFETY: GetSystemMetrics returns cached metrics.
     let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: GetSystemMetrics reads cached metrics for a constant index
+    // and is safe from any thread.
     let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     if w > 0 && h > 0 {
         format!("{}x{}", w, h)
@@ -236,6 +242,8 @@ pub fn work_area_size() -> Option<(i32, i32)> {
         right: 0,
         bottom: 0,
     };
+    // SAFETY: rect is a writable RECT owned here, and SPI_GETWORKAREA
+    // writes exactly one RECT through the cast void pointer.
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -401,6 +409,8 @@ mod tests {
         assert_eq!(rc, ERROR_SUCCESS, "create test key");
         let nul = [0u16; 1];
         let rc =
+            // SAFETY: hkey is the test key created above; name and nul
+            // outlive the call, and the 2-byte REG_SZ is its own NUL.
             unsafe { RegSetValueExW(hkey, name.as_ptr(), 0, REG_SZ, nul.as_ptr() as *const u8, 2) };
         assert_eq!(rc, ERROR_SUCCESS, "write empty REG_SZ");
         assert_eq!(
@@ -408,7 +418,11 @@ mod tests {
             Some(String::new()),
             "empty REG_SZ is empty, not missing"
         );
+        // SAFETY: hkey came from RegCreateKeyExW above; closed here once,
+        // before the key deletion below.
         unsafe { RegCloseKey(hkey) };
+        // SAFETY: sub is the null-terminated path of the same test key,
+        // and its handle is already closed.
         unsafe {
             RegDeleteKeyW(HKEY_CURRENT_USER, sub.as_ptr());
         }

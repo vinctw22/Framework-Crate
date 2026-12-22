@@ -328,6 +328,11 @@ impl App {
                     tracing::warn!("Refusing to open non-whitelisted URL: {}", url);
                     return Some(Task::none());
                 }
+                // SAFETY: `open_wide`/`url_wide` are NUL-terminated UTF-16
+                // buffers that outlive the call, and null hwnd/directory/
+                // parameters are documented as permitted; the URL is already
+                // whitelisted to https above, and the return code is
+                // classified as failure when <= 32 right below.
                 unsafe {
                     use windows_sys::Win32::UI::Shell::ShellExecuteW;
                     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

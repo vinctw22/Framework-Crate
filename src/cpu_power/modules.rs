@@ -90,6 +90,9 @@ fn has_staging_space(free: Option<u64>) -> bool {
 fn free_space_bytes(dir: &std::path::Path) -> Option<u64> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0u64;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call
+    // and the two optional out-pointers are documented as nullable; ok gates
+    // whether `free` holds a written value.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -2703,6 +2706,9 @@ mod tests {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is a NUL-terminated path buffer outliving the call;
+        // the handle is asserted not INVALID_HANDLE_VALUE right below before
+        // being wrapped into a File.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -2720,6 +2726,9 @@ mod tests {
             windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
             "open test directory"
         );
+        // SAFETY: the handle was just asserted to be a real CreateFileW
+        // result; File takes unique ownership of it and closes it once when
+        // this test drops the value.
         let file = unsafe { std::fs::File::from_raw_handle(handle) };
         let (volume, index) = file_identity(&file).unwrap();
 

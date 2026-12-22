@@ -139,6 +139,9 @@ fn open_plain_dir_with_access(path: &Path, access: u32) -> Result<(File, u32, u6
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path outliving the call;
+    // null security attributes and template handle are permitted here; the
+    // INVALID_HANDLE_VALUE failure is handled immediately below.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -157,9 +160,15 @@ fn open_plain_dir_with_access(path: &Path, access: u32) -> Result<(File, u32, u6
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: the handle was validated against INVALID_HANDLE_VALUE just
+    // above; File takes unique ownership of it and closes it once on drop.
     let file = unsafe { File::from_raw_handle(handle) };
     let (volume, index) = file_identity(&file)?;
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data, so the all-zero
+    // value is a valid instance until the query below fills it in.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: file.as_raw_handle() is the live handle owned above and
+    // &mut info is a local struct outliving the call; ok is checked next.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     if ok == 0 {
         return Err(format!(
@@ -177,7 +186,11 @@ fn open_plain_dir_with_access(path: &Path, access: u32) -> Result<(File, u32, u6
 }
 
 pub(super) fn file_identity(file: &File) -> Result<(u32, u64), String> {
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data, so the all-zero
+    // value is a valid instance until the query below fills it in.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: file.as_raw_handle() is the live handle owned above and
+    // &mut info is a local struct outliving the call; ok is checked next.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     if ok == 0 {
         return Err(format!(
@@ -197,6 +210,9 @@ pub(super) fn lock_zip(path: &Path) -> Result<File, String> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path outliving the call;
+    // null security attributes and template handle are permitted here; the
+    // INVALID_HANDLE_VALUE failure is handled immediately below.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -215,6 +231,8 @@ pub(super) fn lock_zip(path: &Path) -> Result<File, String> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: the handle was validated against INVALID_HANDLE_VALUE just
+    // above; File takes unique ownership of it and closes it once on drop.
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 

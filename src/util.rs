@@ -109,6 +109,8 @@ pub(crate) fn read_validated_file_bytes(path: &std::path::Path) -> std::io::Resu
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: `wide` is null-terminated and lives until the handle is no
+    // longer needed; the result is checked against INVALID_HANDLE_VALUE.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -123,8 +125,14 @@ pub(crate) fn read_validated_file_bytes(path: &std::path::Path) -> std::io::Resu
     if handle == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: handle is the fresh, otherwise-unowned CreateFileW handle
+    // checked above; File takes sole ownership of it from here on.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain integer data, so zeroed
+    // bytes are a valid value; the call below fills it before use.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the raw handle is owned by `file` and `info` is writable;
+    // the call only writes `info`, and only on success.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }

@@ -48,6 +48,8 @@ fn show_dialog(save: bool) -> Result<Option<PathBuf>, String> {
     .chain(std::iter::once(0))
     .collect();
 
+    // SAFETY: OPENFILENAMEW is plain data, so zeroed bytes are valid; all
+    // pointers the dialog reads are assigned before the call below.
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.lpstrFilter = filter.as_ptr();

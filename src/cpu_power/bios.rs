@@ -295,6 +295,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
 
         // Nothing written yet.
@@ -314,8 +320,18 @@ mod tests {
         assert!(path.exists(), "the corrupt file must not be removed");
 
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -325,6 +341,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
 
         let path = dir.path().join("bios_defaults.toml");
@@ -336,8 +358,18 @@ mod tests {
         assert!(path.is_dir(), "the unreadable path must be left in place");
 
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -348,6 +380,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
         let path = dir.path().join("bios_defaults.toml");
         std::fs::write(
@@ -361,8 +399,18 @@ mod tests {
         );
         assert!(path.exists(), "the invalid file must be kept, not removed");
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -372,6 +420,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
         let path = dir.path().join("bios_defaults.toml");
         std::fs::write(
@@ -385,8 +439,18 @@ mod tests {
         );
         assert!(path.exists(), "the invalid file must be kept, not removed");
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -398,6 +462,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
         let path = dir.path().join("bios_defaults.toml");
         std::fs::write(
@@ -411,8 +481,18 @@ mod tests {
         );
         assert!(path.exists(), "the invalid file must be kept, not removed");
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -422,6 +502,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
         let path = dir.path().join("bios_defaults.toml");
         // Valid MSR half; the read-only MMIO mirror exceeds the per-model cap
@@ -436,8 +522,18 @@ mod tests {
             "MMIO model-cap overflow must not quarantine a valid MSR snapshot"
         );
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -447,6 +543,12 @@ mod tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
         let defaults = BiosDefaults {
             pl1_watts: 15.0,
@@ -486,6 +588,10 @@ mod tests {
             PersistedBios::Loaded(loaded2) => assert_eq!(loaded2.pl1_watts, 35.0),
             other => panic!("expected Loaded, got {other:?}"),
         }
+        // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so this
+        // restore stays ordered against the other tests mutating this
+        // key. Lock-free App-test readers cannot UB (std::env is
+        // internally locked) but may observe the transient value.
         unsafe {
             if let Some(v) = prev {
                 std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v);
@@ -505,6 +611,12 @@ mod stable_backup_tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
         let path = dir.path().join("bios_defaults.toml");
         let content = "this is not = valid = toml [[[";
@@ -516,8 +628,18 @@ mod stable_backup_tests {
         let backup = path.with_extension("toml.corrupt");
         assert_eq!(std::fs::read_to_string(backup).unwrap(), content);
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }
@@ -527,6 +649,12 @@ mod stable_backup_tests {
         let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+        // SAFETY: CONFIG_DIR_TEST_LOCK (held by `_env_guard` above)
+        // serializes this against the other tests mutating this key.
+        // std::env locks all access on Windows, so the lock-free readers
+        // that exist cannot UB; App tests read this key via
+        // config::load() without the lock and may see this transient
+        // value: a known test-isolation gap, not a soundness problem.
         unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
 
         let path = dir.path().join("bios_defaults.toml");
@@ -551,8 +679,18 @@ mod stable_backup_tests {
         assert_eq!(backups, 1, "reloading must not create another backup");
 
         if let Some(v) = prev {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this restore stays ordered against the other mutators of
+            // this key. Lock-free App-test readers cannot UB (std::env
+            // locks all access internally) but may observe the transient
+            // value: a known test-isolation gap, not a soundness problem.
             unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v) };
         } else {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK, so
+            // this remove is ordered against the other mutators of the
+            // key. Lock-free App-test readers cannot UB (std::env locks
+            // all access internally) but may briefly see the key absent:
+            // a test-isolation gap, not a soundness problem.
             unsafe { std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR") };
         }
     }

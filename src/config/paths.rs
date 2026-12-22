@@ -166,7 +166,11 @@ pub(crate) fn is_symlink_or_junction(path: &std::path::Path) -> bool {
     if handle == INVALID_HANDLE_VALUE {
         return false;
     }
+    // SAFETY: FILE_ATTRIBUTE_TAG_INFO is plain data, so zeroed bytes are
+    // valid; they only seed the out-param filled by the call below.
     let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: handle is the live CreateFileW handle checked above and
+    // `info` is writable for the exact size passed.
     let ok = unsafe {
         GetFileInformationByHandleEx(
             handle,
