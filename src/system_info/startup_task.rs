@@ -13,6 +13,68 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, Ope
 pub(super) const STARTUP_TASK_NAME: &str = "FrameworkCrate";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Single source of truth for the single-instance mutex name.
+///
+/// The GUI's [`SingleInstanceGuard`] and the `--uninstall-cleanup`
+/// running-GUI gate (via [`gui_instance_running`]) must agree on this
+/// exact string. `framework-crate.iss` repeats it as the `AppMutex`
+/// literal (out of scope for this change); if this value ever changes, the
+/// `.iss` must be changed in the same release or Setup's close-the-app
+/// prompt silently stops working.
+///
+/// `Local\` scopes the object to the caller's logon session: unprefixed
+/// names are per-session anyway, and `Global\` would fail closed without
+/// SeCreateGlobalPrivilege (see `acquire_single_instance` in `main.rs`).
+pub const SINGLE_INSTANCE_MUTEX: &str = "Local\\FrameworkCrateSingleInstance";
+
+/// Whether a running GUI instance currently holds [`SINGLE_INSTANCE_MUTEX`].
+///
+/// Probes with `OpenMutexW` and a zero access mask: the call requests no
+/// rights, so — unlike `CreateMutexW` — it never creates the object (a probe
+/// that briefly brought the name to life would make a GUI starting inside
+/// that window exit as "already running") and never takes ownership or
+/// waits. A successful open means the object exists, i.e. a GUI holds it.
+/// Only `ERROR_FILE_NOT_FOUND` means "definitely not running"; every other
+/// failure (access denied, handle exhaustion, type mismatch) reports the
+/// GUI as running so callers fail closed and refuse the EC write.
+///
+/// Scope caveat: `Local\` is per-session, so this is only valid for callers
+/// that share the GUI's session (the interactive uninstaller's cleanup, or a
+/// manual same-session run). A session 0 SYSTEM process cannot see a user
+/// session's mutex; do not call this from the sign-out handover without a
+/// cross-session-capable variant.
+pub fn gui_instance_running() -> bool {
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    let wide = to_wide(SINGLE_INSTANCE_MUTEX);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the
+    // call; the returned handle (if any) is closed immediately below and
+    // is never dereferenced.
+    let handle = unsafe { OpenMutexW(0, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        // SAFETY: GetLastError read immediately after the failing OpenMutexW.
+        let err = unsafe { GetLastError() };
+        return err != ERROR_FILE_NOT_FOUND;
+    }
+    // SAFETY: handle came from the successful OpenMutexW above and is not
+    // used afterwards.
+    unsafe { CloseHandle(handle) };
+    true
+}
+
+/// Serialises the tests that create, hold, or probe
+/// [`SINGLE_INSTANCE_MUTEX`] (this module plus the cleanup-gate tests).
+///
+/// The test harness runs tests concurrently in one process. `acquire` keeps
+/// a live handle only in the `Ok(Some)` case — a second acquire while the
+/// mutex exists closes its handle and returns `Ok(None)` — so a test that
+/// asserted "mutex held" without this lock could race the first holder
+/// dropping its guard and turn the probe false. Holding a process-wide
+/// lock across those tests makes the held-state assertions deterministic.
+#[cfg(test)]
+pub(crate) static SINGLE_INSTANCE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Process-wide single-instance guard backed by Windows named mutex.
 pub struct SingleInstanceGuard {
     _handle: *mut core::ffi::c_void,
@@ -1235,6 +1297,20 @@ pub fn set_startup_launch(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_instance_running_true_while_mutex_held() {
+        let _serial = SINGLE_INSTANCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Whether this test acquires the mutex (Ok(Some)) or a real GUI
+        // already holds it (Ok(None)), the probe must report "running" —
+        // the whole safety property the cleanup gate relies on. The probe
+        // can only be asserted in the held state: a false assertion would
+        // race the developer's own GUI or sibling tests, so it is omitted.
+        let _hold = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX);
+        assert!(gui_instance_running());
+    }
 
     #[test]
     fn task_xml_sets_startup_critical_settings() {

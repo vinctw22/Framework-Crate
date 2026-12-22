@@ -380,8 +380,10 @@ fn acquire_single_instance(minimized: bool) -> Option<system_info::SingleInstanc
     // Local\ scopes the mutex to this logon session: unprefixed names are
     // per-session anyway, and Global\ would fail closed without
     // SeCreateGlobalPrivilege. Cross-user races need two elevated
-    // sessions racing EC writes; documented, accepted.
-    match system_info::SingleInstanceGuard::acquire("Local\\FrameworkCrateSingleInstance") {
+    // sessions racing EC writes; documented, accepted. The name comes from
+    // `system_info::SINGLE_INSTANCE_MUTEX`, the single source of truth
+    // shared with the uninstall-cleanup gate and the installer's AppMutex.
+    match system_info::SingleInstanceGuard::acquire(system_info::SINGLE_INSTANCE_MUTEX) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
             fallback_log(&format!(
@@ -513,10 +515,12 @@ fn main() {
         std::process::exit(0);
     }
     // Headless hardware restore launched by the uninstaller. Runs before the
-    // single-instance mutex and before any UI/tracing setup.
+    // single-instance mutex and before any UI/tracing setup; the mode itself
+    // refuses to touch the EC while a GUI instance holds the mutex unless
+    // --force is given (see cleanup::run).
     if args.iter().any(|a| a == "--uninstall-cleanup") {
         fallback_log("uninstall-cleanup: invoked");
-        std::process::exit(cleanup::run());
+        std::process::exit(cleanup::run(&args[1..]));
     }
     // Headless sign-out handover launched by the FrameworkCrateHandover
     // task as SYSTEM. Runs before the single-instance mutex (the app may be

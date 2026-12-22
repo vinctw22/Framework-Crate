@@ -280,6 +280,27 @@ fn app_process_running() -> Result<bool, String> {
 /// enumeration fails, fall back to the old WTSActive check; both checks are
 /// fail-open when they cannot answer, because leaving the fan pinned is worse
 /// than a possible transient clobber.
+///
+/// 【VERIFY-ONLY / 設計凍結 — 未经實體驗證不得改動本偵測】
+/// A planned migration wanted to replace the process enumeration with a
+/// probe of the GUI's single-instance mutex
+/// (`system_info::gui_instance_running`). That swap is blocked on this
+/// process, not on the code: the handover runs as SYSTEM in session 0
+/// (`--handover` branch in `main.rs`; SYSTEM task registered in
+/// `system_info::handover_task`), while `Local\` named objects live in the
+/// caller's session namespace. Whether a session 0 probe of the GUI's mutex
+/// name can even observe an interactive session's instance is empirical,
+/// and a wrong answer here silently disables the handover forever (the
+/// blocked state only ever defers the handover; it never executes it).
+/// Hardware validation checklist before any migration:
+///   1. sign out with the GUI running in the user session and confirm the
+///      probe reports "running" (handover defers) and resumes after the
+///      session is gone;
+///   2. repeat with a fast-user-switched and with an RDP-disconnected
+///      session (the exact gaps process enumeration closes today);
+///   3. confirm a false "not running" cannot appear between winlogon
+///      killing session processes and the task's 30 s delay;
+///   4. keep the process-enumeration path as fallback for one release.
 fn handover_blocked() -> Option<String> {
     match app_process_running() {
         Ok(true) => Some("another Framework Crate instance is running".to_string()),
