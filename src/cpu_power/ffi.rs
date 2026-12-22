@@ -689,6 +689,45 @@ fn check_authenticode(p: &std::path::Path) -> AuthenticodeOutcome {
     }
 }
 
+/// Canonicalize returns verbatim `\\?\` paths; strip the prefix first or the
+/// prefix comparison in `dll_path_policy` always fails.
+fn strip_verbatim(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    s.to_string()
+}
+
+/// Path-anchoring policy for the canonicalized DLL path: the file must be
+/// exactly `<ProgramFiles>\PawnIO\PawnIOLib.dll`. `canon == None` means the
+/// OS could not resolve a final path and is refused; `known_pf == None`
+/// only skips the prefix half (the suffix is still required). Kept separate
+/// from `verify_dll_path` so the policy is unit-testable with synthetic
+/// paths, and so the Authenticode-only debug bypass can never relax it.
+fn dll_path_policy(
+    canon: Option<&std::path::Path>,
+    known_pf: Option<&std::path::Path>,
+) -> Result<(), &'static str> {
+    let canon = canon.ok_or("cannot canonicalize DLL path")?;
+    let canon_str = strip_verbatim(&canon.to_string_lossy().to_lowercase()).replace('/', "\\");
+    let suffix = "\\pawnio\\pawniolib.dll";
+    // Reconstruct expected prefix from the OS-known Program Files when available.
+    let prefix_ok = known_pf.map(|pf| {
+        let mut pre = pf.to_string_lossy().to_lowercase().replace('/', "\\");
+        if !pre.ends_with('\\') {
+            pre.push('\\');
+        }
+        canon_str.starts_with(&pre)
+    });
+    if !canon_str.ends_with(suffix) || prefix_ok == Some(false) {
+        return Err("DLL path mismatch");
+    }
+    Ok(())
+}
+
 /// Verifies DLL is at expected location and not a symlink/reparse point before loading.
 fn verify_dll_path() -> Result<(), &'static str> {
     let p = resolved_dll_path();
@@ -699,32 +738,24 @@ fn verify_dll_path() -> Result<(), &'static str> {
         return Err("DLL is symlink");
     }
     // Canonicalize and require the exact <ProgramFiles>\PawnIO\PawnIOLib.dll
-    // suffix instead of a loose substring match.
-    // NOTE: canonicalize returns verbatim \\?\ paths; strip the prefix first
-    // or the prefix comparison below always fails.
-    fn strip_verbatim(s: &str) -> String {
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{rest}");
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return rest.to_string();
-        }
-        s.to_string()
-    }
-    if let Ok(canon) = std::fs::canonicalize(&p) {
-        let canon_str = strip_verbatim(&canon.to_string_lossy().to_lowercase()).replace('/', "\\");
-        let suffix = "\\pawnio\\pawniolib.dll";
-        // Reconstruct expected prefix from the OS-known Program Files when available.
-        let prefix_ok = known_program_files().map(|pf| {
-            let mut pre = pf.to_string_lossy().to_lowercase().replace('/', "\\");
-            if !pre.ends_with('\\') {
-                pre.push('\\');
+    // suffix instead of a loose substring match. Failing to canonicalize is
+    // itself a refusal: without the OS-resolved final path the anchor below
+    // cannot be checked, and a symbolic link or mount point could send the
+    // load anywhere while every check silently passes.
+    match std::fs::canonicalize(&p) {
+        Ok(canon) => {
+            if let Err(e) = dll_path_policy(Some(&canon), known_program_files().as_deref()) {
+                warn!("PawnIO DLL canonical path unexpected: {}", canon.display());
+                return Err(e);
             }
-            canon_str.starts_with(&pre)
-        });
-        if !canon_str.ends_with(suffix) || prefix_ok == Some(false) {
-            warn!("PawnIO DLL canonical path unexpected: {}", canon.display());
-            return Err("DLL path mismatch");
+        }
+        Err(e) => {
+            warn!(
+                "cannot canonicalize PawnIO DLL path ({}): {}",
+                e,
+                p.display()
+            );
+            return Err("cannot canonicalize DLL path");
         }
     }
     // Authenticode check via PowerShell Get-AuthenticodeSignature (cached until
@@ -1081,5 +1112,50 @@ mod tests {
             WingetOutcome::Failed(detail) => assert!(detail.contains("exit code")),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dll_path_policy_refuses_missing_canonical_path() {
+        let pf = std::path::Path::new(r"C:\Program Files");
+        assert_eq!(
+            dll_path_policy(None, Some(pf)),
+            Err("cannot canonicalize DLL path")
+        );
+    }
+
+    #[test]
+    fn dll_path_policy_refuses_wrong_suffix() {
+        let pf = std::path::Path::new(r"C:\Program Files");
+        let canon = std::path::Path::new(r"C:\Program Files\PawnIO\evil.dll");
+        assert_eq!(
+            dll_path_policy(Some(canon), Some(pf)),
+            Err("DLL path mismatch")
+        );
+    }
+
+    #[test]
+    fn dll_path_policy_refuses_wrong_prefix() {
+        let pf = std::path::Path::new(r"C:\Program Files");
+        // Exact suffix, wrong parent: a copy planted elsewhere on disk.
+        let canon = std::path::Path::new(r"D:\Games\PawnIO\PawnIOLib.dll");
+        assert_eq!(
+            dll_path_policy(Some(canon), Some(pf)),
+            Err("DLL path mismatch")
+        );
+    }
+
+    #[test]
+    fn dll_path_policy_accepts_expected_location() {
+        let pf = std::path::Path::new(r"C:\Program Files");
+        let canon = std::path::Path::new(r"C:\Program Files\PawnIO\PawnIOLib.dll");
+        assert_eq!(dll_path_policy(Some(canon), Some(pf)), Ok(()));
+        // Canonicalize hands back verbatim \\?\ paths and mixed case.
+        let verbatim = std::path::Path::new(r"\\?\C:\PROGRAM FILES\PawnIO\pawniolib.dll");
+        assert_eq!(dll_path_policy(Some(verbatim), Some(pf)), Ok(()));
+        // Unknown Program Files (query failed) still requires the suffix.
+        let elsewhere = std::path::Path::new(r"\\?\D:\Other\PawnIO\PawnIOLib.dll");
+        assert_eq!(dll_path_policy(Some(elsewhere), None), Ok(()));
+        let wrong = std::path::Path::new(r"\\?\D:\Other\PawnIO\evil.dll");
+        assert_eq!(dll_path_policy(Some(wrong), None), Err("DLL path mismatch"));
     }
 }
