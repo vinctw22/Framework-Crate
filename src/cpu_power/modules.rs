@@ -2,13 +2,14 @@
 //! the local version marker, and the blob caches used by the limit paths.
 //! PawnIO verifies every module signature before loading it.
 
+use std::collections::BTreeMap;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DISPOSITION_INFORMATION, FILE_ID_BOTH_DIR_INFORMATION,
@@ -46,6 +47,32 @@ const RYZEN_SMU_FILE: &str = "RyzenSMU.bin";
 
 /// Files extracted from the upstream ZIP and required before promotion.
 const REQUIRED_MODULES: [&str; 3] = [INTEL_MSR_FILE, INTEL_MCHBAR_FILE, RYZEN_SMU_FILE];
+
+/// Marker file recording the sha256 of every module blob as the last
+/// endorsed path saw it: a successful promotion or an explicit re-detect.
+/// The marker is a purely local self-consistency baseline. Upstream
+/// PawnIO.Modules versions are not controlled by this app, so no expected
+/// hash or content fingerprint for any upstream release may ever live
+/// here; the recorded hashes describe only the bytes promotion or a
+/// re-detect last read. The file sits in the user-writable modules
+/// directory and a same-user process can rewrite it together with the
+/// blobs, so the marker enforces re-download discipline and makes
+/// tampering visible; it is not a boundary against the same user.
+const MODULES_INTEGRITY_FILE: &str = "integrity.json";
+/// Upper bound for the marker file. A marker for the required modules is
+/// a few hundred bytes, so anything at or above this size is corrupt.
+const MAX_INTEGRITY_MARKER_BYTES: u64 = 16 * 1024;
+
+/// Surfaced through `CpuPowerUnavailable::Setup` when the modules path
+/// fails structural checks: a reparse point where a plain file or pinned
+/// directory is required, a failed pinned read, or a directory identity
+/// that no longer matches its pin.
+const MODULE_PATH_INTEGRITY_ERROR: &str = "module path failed integrity checks";
+/// Surfaced when the bytes on disk no longer match the marker recorded by
+/// the last endorsed path. The message must name both escape routes:
+/// re-download, or place modules manually and use re-detect.
+const MODULE_CHANGED_ERROR: &str =
+    "module has changed since install, re-download or place modules and use re-detect";
 
 /// Upper bound for the downloaded Modules ZIP. Releases are a few hundred KB;
 /// anything larger is either the wrong file or a decompression-bomb attempt.
@@ -798,6 +825,103 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Serializes the integrity marker as a flat JSON object of string values.
+/// Keys are limited to the required module file names and values to
+/// lowercase hex, so no JSON escaping is required here;
+/// `parse_integrity_marker` is the exact inverse and rejects anything this
+/// writer would not produce.
+fn integrity_marker_json(hashes: &[(String, String)]) -> Vec<u8> {
+    let mut out = String::from("{\n");
+    for (i, (name, hash)) in hashes.iter().enumerate() {
+        out.push_str(&format!("  \"{name}\": \"{hash}\""));
+        if i + 1 < hashes.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("}\n");
+    out.into_bytes()
+}
+
+/// Parses the integrity marker. Only what `integrity_marker_json` writes
+/// (plus unknown extra keys, for forward compatibility) is accepted:
+/// nesting, escapes, duplicate keys, non-string values, or any stray byte
+/// is a parse error, and every caller treats a parse error as a fail-closed
+/// refusal rather than a partial read.
+fn parse_integrity_marker(raw: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    fn skip_ws(text: &[u8], pos: &mut usize) {
+        while matches!(text.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            *pos += 1;
+        }
+    }
+    fn parse_string(text: &[u8], pos: &mut usize) -> Result<String, String> {
+        if text.get(*pos) != Some(&b'"') {
+            return Err("expected quoted marker string".to_string());
+        }
+        *pos += 1;
+        let start = *pos;
+        while let Some(&byte) = text.get(*pos) {
+            match byte {
+                b'"' => {
+                    let value = std::str::from_utf8(&text[start..*pos])
+                        .map_err(|_| "marker string is not valid utf-8".to_string())?
+                        .to_string();
+                    *pos += 1;
+                    return Ok(value);
+                }
+                // The writer never emits escapes; accepting them would let a
+                // crafted marker smuggle a duplicate key past the check.
+                b'\\' => return Err("escapes are not valid in marker strings".to_string()),
+                0x00..=0x1f => return Err("control byte in marker string".to_string()),
+                _ => *pos += 1,
+            }
+        }
+        Err("unterminated marker string".to_string())
+    }
+    let mut pos = 0usize;
+    skip_ws(raw, &mut pos);
+    if raw.get(pos) != Some(&b'{') {
+        return Err("integrity marker is not a JSON object".to_string());
+    }
+    pos += 1;
+    let mut entries = BTreeMap::new();
+    skip_ws(raw, &mut pos);
+    if raw.get(pos) == Some(&b'}') {
+        pos += 1;
+    } else {
+        loop {
+            let key = parse_string(raw, &mut pos)?;
+            skip_ws(raw, &mut pos);
+            if raw.get(pos) != Some(&b':') {
+                return Err("expected ':' in integrity marker".to_string());
+            }
+            pos += 1;
+            skip_ws(raw, &mut pos);
+            let value = parse_string(raw, &mut pos)?;
+            if entries.insert(key, value).is_some() {
+                return Err("duplicate key in integrity marker".to_string());
+            }
+            skip_ws(raw, &mut pos);
+            match raw.get(pos) {
+                Some(&b',') => {
+                    pos += 1;
+                    skip_ws(raw, &mut pos);
+                }
+                Some(&b'}') => {
+                    pos += 1;
+                    break;
+                }
+                _ => return Err("malformed integrity marker object".to_string()),
+            }
+        }
+    }
+    skip_ws(raw, &mut pos);
+    if pos != raw.len() {
+        return Err("trailing bytes after integrity marker".to_string());
+    }
+    Ok(entries)
+}
+
 static MODULES_CACHE: parking_lot::RwLock<Option<bool>> = parking_lot::RwLock::new(None);
 static AMD_MODULES_CACHE: parking_lot::RwLock<Option<bool>> = parking_lot::RwLock::new(None);
 static MODULE_RECOVERY_ONCE: std::sync::Once = std::sync::Once::new();
@@ -1333,6 +1457,27 @@ fn promote_modules(src: &std::fs::File, dst: &std::fs::File) -> Result<(), Strin
         installed.push(name.to_string());
     }
 
+    // Record the integrity baseline for what was just promoted while a
+    // rollback can still restore the old set: a marker write failure must
+    // not leave a new module set that the load side has no hashes for, and
+    // the atomic replace means a failure can also not leave a partial or
+    // orphan marker behind.
+    let hashes = match module_hashes_relative(dst) {
+        Ok(hashes) => hashes,
+        Err(e) => {
+            rollback_promote(dst, &installed, &backups);
+            return Err(e);
+        }
+    };
+    if hashes.len() != REQUIRED_MODULES.len() {
+        rollback_promote(dst, &installed, &backups);
+        return Err("module set incomplete before the integrity marker was recorded".to_string());
+    }
+    if let Err(e) = write_integrity_marker_relative(dst, &hashes) {
+        rollback_promote(dst, &installed, &backups);
+        return Err(format!("failed to record the module integrity marker: {e}"));
+    }
+
     for (_, backup) in &backups {
         if let Err(e) = remove_relative_entry(dst, backup) {
             // The new set is already installed; a leftover backup is cleaned
@@ -1422,6 +1567,103 @@ fn copy_new_module(
         std::io::ErrorKind::AlreadyExists,
         "cannot allocate a temporary module file",
     ))
+}
+
+/// sha256 of every required module currently present as a regular file
+/// under a pinned modules handle. Files that are not present are omitted:
+/// the marker records a baseline only for what exists.
+fn module_hashes_relative(dir: &std::fs::File) -> Result<Vec<(String, String)>, String> {
+    use std::io::Read;
+    let mut hashes = Vec::new();
+    for name in REQUIRED_MODULES {
+        let mut file = match open_regular_relative(
+            dir,
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ,
+        ) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read {name} for integrity hashing: {e}")),
+        };
+        let mut blob = Vec::new();
+        file.read_to_end(&mut blob)
+            .map_err(|e| format!("cannot read {name} for integrity hashing: {e}"))?;
+        hashes.push((name.to_string(), sha256_hex(&blob)));
+    }
+    Ok(hashes)
+}
+
+/// Atomically replaces the integrity marker relative to a pinned modules
+/// handle: create a unique `.tmp-` file with `FILE_CREATE`, write, sync,
+/// then rename over the name while the handle is open - the same convention
+/// as `copy_new_module`, so readers never observe a partial marker and a
+/// planted predictable temp name cannot redirect the write.
+fn write_integrity_marker_relative(
+    dir: &std::fs::File,
+    hashes: &[(String, String)],
+) -> Result<(), String> {
+    use std::io::Write;
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let payload = integrity_marker_json(hashes);
+    for attempt in 0..8 {
+        let temporary = format!("{MODULES_INTEGRITY_FILE}.tmp-{nonce}-{attempt}");
+        let mut output = match relative_open(
+            dir,
+            &temporary,
+            DELETE | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_ATTRIBUTE_NORMAL,
+        ) {
+            Ok(file) => file,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || matches!(e.raw_os_error(), Some(80 | 183)) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("cannot create marker temp file: {e}")),
+        };
+        let written = output
+            .write_all(&payload)
+            .and_then(|_| output.sync_all())
+            .map_err(|e| format!("cannot write integrity marker: {e}"));
+        if let Err(e) = written {
+            let _ = mark_delete(&output);
+            drop(output);
+            return Err(e);
+        }
+        if let Err(e) = rename_relative_handle(&output, dir, MODULES_INTEGRITY_FILE) {
+            let _ = mark_delete(&output);
+            drop(output);
+            return Err(format!("cannot replace integrity marker: {e}"));
+        }
+        drop(output);
+        return Ok(());
+    }
+    Err("cannot allocate a temporary integrity marker".to_string())
+}
+
+/// Rebuilds the integrity marker from the files currently in a pinned
+/// modules directory. Every endorsed write path must refresh the marker:
+/// upstream module versions are not pinned by this app, so promoting a
+/// re-downloaded release and re-detecting manually placed modules are the
+/// only ways a module change can be endorsed, and without the refresh the
+/// load side would reject both as unendorsed changes.
+fn rebuild_integrity_marker(dir: &std::fs::File) -> Result<(), String> {
+    let hashes = module_hashes_relative(dir)?;
+    if hashes.is_empty() {
+        // Nothing is installed: there is no baseline to record, and the
+        // presence gates already tell the user the modules are missing.
+        return Ok(());
+    }
+    write_integrity_marker_relative(dir, &hashes)
 }
 
 fn rollback_promote(dir: &std::fs::File, installed: &[String], backups: &[(String, String)]) {
@@ -1794,9 +2036,24 @@ pub fn open_modules_dir() -> Result<(), String> {
 }
 
 /// Re-validates modules after manual placement; clears caches. `amd`
-/// selects which vendor's blobs gate the result.
+/// selects which vendor's blobs gate the result. An explicit re-detect is
+/// also the endorsement action for manually placed modules: the integrity
+/// marker is rewritten from the files currently in the directory before
+/// the caches refill, so the accepted set passes the load-time comparison.
 pub fn redetect_modules(amd: bool) -> bool {
     invalidate_blob_cache();
+    let dir = match ModulesDir::open() {
+        Ok(dir) => dir,
+        Err(e) => {
+            warn!("cannot pin modules directory for re-detect: {e}");
+            return false;
+        }
+    };
+    if let Err(e) = rebuild_integrity_marker(dir.handle()) {
+        warn!("cannot rebuild the module integrity marker after re-detect: {e}");
+        return false;
+    }
+    drop(dir);
     if amd {
         modules_downloaded_amd()
     } else {
@@ -1804,8 +2061,14 @@ pub fn redetect_modules(amd: bool) -> bool {
     }
 }
 
-/// Loads a module blob through the cache. PawnIO verifies the signature when
-/// the blob is loaded.
+/// Loads a module blob through the cache. The first read mirrors the
+/// promotion-side handle pinning at load time: `ModulesDir` refuses a
+/// swapped directory, `open_regular_relative` refuses directories and
+/// reparse points, and `verify_same` re-checks the directory identity
+/// after reading. The bytes must additionally match the integrity marker
+/// that promotion or a re-detect last wrote. PawnIO still verifies the
+/// module signature before executing anything; this only guarantees that
+/// the file handed to it is the file the last endorsed path saw.
 fn load_blob(
     cache: &parking_lot::Mutex<Option<Arc<Vec<u8>>>>,
     name: &str,
@@ -1816,10 +2079,141 @@ fn load_blob(
             return Ok((**cached).clone());
         }
     }
-    let blob = std::fs::read(modules_dir().join(name)).map_err(|_| "module blob missing")?;
+    let blob = load_pinned_blob(&modules_dir(), name)?;
     let arc = Arc::new(blob.clone());
     *cache.lock() = Some(arc);
     Ok(blob)
+}
+
+/// Why a single pinned load attempt failed.
+enum LoadError {
+    /// The blob is not present under the pinned handle.
+    Missing,
+    /// A structural check on the pinned path failed: a non-regular or
+    /// reparse file, a failed pinned open or read, or an unopenable
+    /// marker.
+    Integrity,
+    /// The bytes no longer match the marker baseline, or the marker itself
+    /// cannot be trusted (unparsable, oversized, or missing a baseline for
+    /// this file).
+    Changed,
+    /// The pinned directory identity changed while reading; the caller
+    /// must discard everything read and may retry with fresh pins.
+    DirectoryChanged,
+}
+
+/// Reads the integrity marker relative to a pinned modules handle.
+/// `Ok(None)` means the marker file does not exist yet (installs that
+/// predate the marker).
+fn read_integrity_marker_relative(
+    dir: &std::fs::File,
+) -> Result<Option<BTreeMap<String, String>>, LoadError> {
+    use std::io::Read;
+    let marker_file = match open_regular_relative(
+        dir,
+        MODULES_INTEGRITY_FILE,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ,
+    ) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // A planted directory or reparse point at the marker name, or any
+        // other failure to reach the baseline, means it cannot be trusted.
+        Err(_) => return Err(LoadError::Integrity),
+    };
+    let mut raw = Vec::new();
+    // Bound the read: one byte over the cap means the marker is corrupt.
+    marker_file
+        .take(MAX_INTEGRITY_MARKER_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| LoadError::Integrity)?;
+    if raw.len() as u64 > MAX_INTEGRITY_MARKER_BYTES {
+        return Err(LoadError::Changed);
+    }
+    let entries = parse_integrity_marker(&raw).map_err(|_| LoadError::Changed)?;
+    Ok(Some(entries))
+}
+
+/// One pinned load attempt: read the blob and the marker through the same
+/// pinned handle, re-check the directory identity, then compare hashes.
+/// A missing marker is endorsed by recording the current bytes once -
+/// honest about upgrades: that first read has no detection power for
+/// changes made before it, which is accepted in exchange for not bricking
+/// an install on upgrade.
+fn load_attempt(dir: &ModulesDir, name: &str) -> Result<Vec<u8>, LoadError> {
+    use std::io::Read;
+    let mut file = match open_regular_relative(
+        dir.handle(),
+        name,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ,
+    ) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(LoadError::Missing),
+        Err(_) => return Err(LoadError::Integrity),
+    };
+    let mut blob = Vec::new();
+    file.read_to_end(&mut blob)
+        .map_err(|_| LoadError::Integrity)?;
+    let marker = read_integrity_marker_relative(dir.handle())?;
+    // Both reads happened through the pinned handle; confirm that handle
+    // still describes the same directory before trusting either result.
+    dir.verify_same().map_err(|_| LoadError::DirectoryChanged)?;
+    match marker {
+        Some(marker) => match marker.get(name) {
+            Some(hash) if *hash == sha256_hex(&blob) => Ok(blob),
+            // A marker without a baseline for this file is also an
+            // unendorsed change: the file appeared after the marker was
+            // written. Re-download or re-detect is the way back.
+            _ => Err(LoadError::Changed),
+        },
+        None => {
+            info!(
+                "no module integrity marker present; recording hashes for the current modules once"
+            );
+            if let Err(e) = rebuild_integrity_marker(dir.handle()) {
+                // The bytes already passed the structural checks, so load
+                // them; the marker write is retried on the next load.
+                warn!("cannot record the module integrity marker: {e}");
+            }
+            Ok(blob)
+        }
+    }
+}
+
+/// Drives `load_attempt`: a changed directory identity discards
+/// everything read (including a mid-flight marker endorsement) and retries
+/// once against freshly opened pins; a second failure is final.
+fn load_with_pins(
+    mut open_pin: impl FnMut() -> Result<ModulesDir, String>,
+    name: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let mut dir = open_pin().map_err(|_| MODULE_PATH_INTEGRITY_ERROR)?;
+    for attempt in 0..2u8 {
+        match load_attempt(&dir, name) {
+            Ok(blob) => return Ok(blob),
+            Err(LoadError::Missing) => return Err("module blob missing"),
+            Err(LoadError::Integrity) => return Err(MODULE_PATH_INTEGRITY_ERROR),
+            Err(LoadError::Changed) => {
+                warn!("module {name} no longer matches the integrity marker; refusing to load it");
+                invalidate_blob_cache();
+                return Err(MODULE_CHANGED_ERROR);
+            }
+            Err(LoadError::DirectoryChanged) if attempt == 0 => {
+                warn!("modules directory identity changed while loading {name}; retrying once");
+                // The stale pin withholds delete-sharing, so a fresh pin of
+                // the same path can only be opened once it is closed.
+                drop(dir);
+                dir = open_pin().map_err(|_| MODULE_PATH_INTEGRITY_ERROR)?;
+            }
+            Err(LoadError::DirectoryChanged) => return Err(MODULE_PATH_INTEGRITY_ERROR),
+        }
+    }
+    Err(MODULE_PATH_INTEGRITY_ERROR)
+}
+
+fn load_pinned_blob(dir_path: &Path, name: &str) -> Result<Vec<u8>, &'static str> {
+    load_with_pins(|| ModulesDir::open_at(dir_path.to_path_buf()), name)
 }
 
 /// Loads IntelMSR blob (cached after first load).
@@ -2474,5 +2868,306 @@ drwxr-xr-x  0 0 0  0 Jan 25 21:40 dir/\n";
         assert!(modules_update_needed(None, Some("0.2.11")));
         assert!(modules_update_needed(Some("0.2.11"), None));
         assert!(modules_update_needed(None, None));
+    }
+
+    /// A `ModulesDir` whose recorded identity no longer matches the opened
+    /// directory, i.e. exactly what `verify_pinned` detects when a pin and
+    /// the on-disk object disagree. Used to exercise the retry path without
+    /// racing the pin's exclusive access.
+    fn tampered_pin(path: &Path) -> ModulesDir {
+        let mut dir = ModulesDir::open_at(path.to_path_buf()).expect("pin test modules dir");
+        dir.file_index ^= 1;
+        dir
+    }
+
+    fn install_test_modules(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(path.join(name), format!("content-{name}")).unwrap();
+        }
+    }
+
+    fn read_marker(path: &Path) -> BTreeMap<String, String> {
+        let raw = std::fs::read(path.join(MODULES_INTEGRITY_FILE)).expect("marker file");
+        parse_integrity_marker(&raw).expect("valid marker")
+    }
+
+    #[test]
+    fn integrity_marker_parser_roundtrip_and_rejections() {
+        let hashes = vec![("a.bin".to_string(), "ab".repeat(32))];
+        let parsed = parse_integrity_marker(&integrity_marker_json(&hashes)).unwrap();
+        assert_eq!(
+            parsed.get("a.bin").map(String::as_str),
+            Some(&"ab".repeat(32)[..])
+        );
+        // Forward compatibility: unknown keys parse and are kept.
+        assert!(
+            parse_integrity_marker(b"{\"future.bin\": \"ab\"}")
+                .unwrap()
+                .contains_key("future.bin")
+        );
+        assert!(parse_integrity_marker(b"{}").unwrap().is_empty());
+        // Everything the writer would not produce is rejected.
+        assert!(parse_integrity_marker(b"").is_err());
+        assert!(parse_integrity_marker(b"not json").is_err());
+        assert!(parse_integrity_marker(b"{").is_err());
+        assert!(parse_integrity_marker(b"{\"a\": \"b\", \"a\": \"c\"}").is_err());
+        assert!(parse_integrity_marker(b"{\"a\\\"x\": \"b\"}").is_err());
+        assert!(parse_integrity_marker(b"{\"a\": \"b\"} trailing").is_err());
+        assert!(parse_integrity_marker(b"{\"a\": {\"nested\": 1}}").is_err());
+        assert!(parse_integrity_marker(b"{\"a\": 1}").is_err());
+    }
+
+    #[test]
+    fn promote_records_integrity_marker() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(src.path().join(name), format!("new-{name}")).unwrap();
+            std::fs::write(dst.path().join(name), format!("old-{name}")).unwrap();
+        }
+        let src_handle = open_plain_dir(src.path()).unwrap().0;
+        let dst_handle = open_plain_dir(dst.path()).unwrap().0;
+        promote_modules(&src_handle, &dst_handle).unwrap();
+
+        let marker = read_marker(dst.path());
+        assert_eq!(marker.len(), REQUIRED_MODULES.len());
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                marker.get(name).map(String::as_str),
+                Some(sha256_hex(format!("new-{name}").as_bytes()).as_str()),
+                "marker must record the promoted bytes, not the old ones"
+            );
+        }
+        for entry in std::fs::read_dir(dst.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp-"), "leftover marker temp file: {name}");
+        }
+    }
+
+    #[test]
+    fn promote_rollback_keeps_old_marker_consistent() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(dst.path().join(name), format!("old-{name}")).unwrap();
+        }
+        let dst_handle = open_plain_dir(dst.path()).unwrap().0;
+        rebuild_integrity_marker(&dst_handle).unwrap();
+        let before = read_marker(dst.path());
+
+        // First module copies; the second is missing and forces rollback.
+        std::fs::write(src.path().join(INTEL_MSR_FILE), "new").unwrap();
+        let src_handle = open_plain_dir(src.path()).unwrap().0;
+        assert!(promote_modules(&src_handle, &dst_handle).is_err());
+
+        // Rollback restored the old modules, so the untouched marker must
+        // still describe exactly what is on disk.
+        let after = read_marker(dst.path());
+        assert_eq!(before, after);
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                after.get(name).map(String::as_str),
+                Some(sha256_hex(format!("old-{name}").as_bytes()).as_str())
+            );
+        }
+        for entry in std::fs::read_dir(dst.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp-"), "leftover marker temp file: {name}");
+        }
+    }
+
+    #[test]
+    fn pinned_load_endorses_first_read_then_rejects_tampered_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        install_test_modules(&modules);
+
+        // No marker yet: first read records the baseline and succeeds.
+        let blob = load_pinned_blob(&modules, INTEL_MSR_FILE).unwrap();
+        assert_eq!(blob, format!("content-{INTEL_MSR_FILE}").into_bytes());
+        let marker = read_marker(&modules);
+        assert_eq!(marker.len(), REQUIRED_MODULES.len());
+
+        // An unendorsed change is refused.
+        std::fs::write(modules.join(INTEL_MSR_FILE), "tampered").unwrap();
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_CHANGED_ERROR)
+        );
+        // Other modules are unaffected by one tampered file.
+        assert!(load_pinned_blob(&modules, INTEL_MCHBAR_FILE).is_ok());
+    }
+
+    #[test]
+    fn pinned_load_rebuilds_marker_after_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        install_test_modules(&modules);
+        load_pinned_blob(&modules, INTEL_MSR_FILE).unwrap();
+
+        std::fs::remove_file(modules.join(MODULES_INTEGRITY_FILE)).unwrap();
+        assert!(load_pinned_blob(&modules, INTEL_MSR_FILE).is_ok());
+        // The rebuild recorded the current bytes, so tampering is detected again.
+        std::fs::write(modules.join(INTEL_MSR_FILE), "tampered").unwrap();
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_CHANGED_ERROR)
+        );
+    }
+
+    #[test]
+    fn pinned_load_rejects_corrupt_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        install_test_modules(&modules);
+        load_pinned_blob(&modules, INTEL_MSR_FILE).unwrap();
+
+        std::fs::write(modules.join(MODULES_INTEGRITY_FILE), "{ not json").unwrap();
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_CHANGED_ERROR)
+        );
+
+        // Over the size cap the marker is also untrusted.
+        std::fs::write(
+            modules.join(MODULES_INTEGRITY_FILE),
+            vec![b' '; MAX_INTEGRITY_MARKER_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_CHANGED_ERROR)
+        );
+    }
+
+    #[test]
+    fn manual_placement_rejected_until_marker_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        install_test_modules(&modules);
+        load_pinned_blob(&modules, INTEL_MSR_FILE).unwrap();
+
+        // Manually replaced modules are refused until an endorsed rebuild
+        // (the same call an explicit re-detect performs).
+        for name in REQUIRED_MODULES {
+            std::fs::write(modules.join(name), format!("manual-{name}")).unwrap();
+        }
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_CHANGED_ERROR)
+        );
+        let handle = open_dir_handle(&modules);
+        rebuild_integrity_marker(&handle).unwrap();
+        drop(handle);
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Ok(format!("manual-{INTEL_MSR_FILE}").into_bytes())
+        );
+    }
+
+    #[test]
+    fn marker_rebuild_skips_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = open_dir_handle(dir.path());
+        rebuild_integrity_marker(&handle).unwrap();
+        assert!(!dir.path().join(MODULES_INTEGRITY_FILE).exists());
+    }
+
+    #[test]
+    fn pinned_load_rejects_reparse_points() {
+        // Same junction-creation style as `modules_dir_skips_reparse_root`.
+        let base = tempfile::tempdir().unwrap();
+        let modules = base.path().join("modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+
+        let create_junction = |link: &Path, target: &Path| {
+            let link_text = link.to_string_lossy().into_owned();
+            let target_text = target.to_string_lossy().into_owned();
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J", &link_text, &target_text])
+                .status()
+                .expect("run mklink");
+            assert!(status.success(), "mklink /J failed for {link_text}");
+        };
+
+        // A junction planted where a module file belongs is not a regular
+        // file and must never be read through.
+        let blob_link = modules.join(INTEL_MSR_FILE);
+        create_junction(&blob_link, &outside);
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_PATH_INTEGRITY_ERROR)
+        );
+        std::fs::remove_dir(&blob_link).unwrap();
+
+        // The same holds for the integrity marker name.
+        std::fs::write(modules.join(INTEL_MSR_FILE), "real").unwrap();
+        let marker_link = modules.join(MODULES_INTEGRITY_FILE);
+        create_junction(&marker_link, &outside);
+        assert_eq!(
+            load_pinned_blob(&modules, INTEL_MSR_FILE),
+            Err(MODULE_PATH_INTEGRITY_ERROR)
+        );
+        std::fs::remove_dir(&marker_link).unwrap();
+    }
+
+    #[test]
+    fn load_with_pins_rejects_unopenable_directory() {
+        let mut calls = 0;
+        let result = load_with_pins(
+            || {
+                calls += 1;
+                Err("injected pin failure".to_string())
+            },
+            INTEL_MSR_FILE,
+        );
+        assert_eq!(result, Err(MODULE_PATH_INTEGRITY_ERROR));
+        assert_eq!(calls, 1, "a failed initial pin must not be retried blindly");
+    }
+
+    #[test]
+    fn load_with_pins_retries_once_when_identity_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        install_test_modules(&modules);
+
+        let mut calls = 0;
+        let result = load_with_pins(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok(tampered_pin(&modules))
+                } else {
+                    ModulesDir::open_at(modules.clone())
+                }
+            },
+            INTEL_MSR_FILE,
+        );
+        assert_eq!(result, Ok(format!("content-{INTEL_MSR_FILE}").into_bytes()));
+        assert_eq!(
+            calls, 2,
+            "a changed identity must trigger exactly one retry"
+        );
+    }
+
+    #[test]
+    fn load_with_pins_gives_up_after_second_changed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("modules");
+        install_test_modules(&modules);
+
+        let mut calls = 0;
+        let result = load_with_pins(
+            || {
+                calls += 1;
+                Ok(tampered_pin(&modules))
+            },
+            INTEL_MSR_FILE,
+        );
+        assert_eq!(result, Err(MODULE_PATH_INTEGRITY_ERROR));
+        assert_eq!(calls, 2, "the retry must be attempted exactly once");
     }
 }
