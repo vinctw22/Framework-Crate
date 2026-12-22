@@ -41,8 +41,8 @@ pub(crate) use startup_task::ensure_handover_log_dir;
 pub(crate) use startup_task::is_elevated;
 pub use startup_task::startup_launch_supported;
 pub use startup_task::{
-    SINGLE_INSTANCE_MUTEX, SingleInstanceGuard, gui_instance_running, set_startup_launch,
-    startup_launch_enabled,
+    CleanupGuardDenied, SINGLE_INSTANCE_MUTEX, SingleInstanceGuard, acquire_cleanup_guard,
+    gui_instance_running, set_startup_launch, startup_launch_enabled,
 };
 pub(crate) use startup_task::{create_protected_directory, known_common_app_data};
 pub use system::{

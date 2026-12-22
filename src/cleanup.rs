@@ -6,11 +6,16 @@
 //!
 //! The installer protects its own run with the `AppMutex`, but a manually
 //! invoked `--uninstall-cleanup` bypasses that protection and would act as a
-//! second EC writer next to a running GUI. This mode therefore refuses to
-//! touch the EC while the single-instance mutex is held, unless `--force`
-//! explicitly overrides the gate.
+//! second EC writer next to a running GUI. This mode therefore acquires the
+//! GUI's single-instance mutex as a held guard before any EC contact and
+//! keeps it until the restore finishes: a GUI starting inside that window
+//! loses its own single-instance race and exits instead of writing the EC
+//! alongside cleanup. A mutex held by someone else, a failed acquire, or a
+//! session that cannot confirm the GUI state (session 0) makes the mode exit
+//! 1 without touching hardware, unless `--force` bypasses the gate outright.
 
 use crate::cli::{EcClient, EcHw};
+use crate::system_info::{CleanupGuardDenied, SingleInstanceGuard};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -31,33 +36,79 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// [`run`] with the hardware restore injected, so tests can verify the
-/// running-GUI gate without an EC behind it.
+/// running-GUI gate without an EC behind it. Uses the real cleanup guard;
+/// tests that need specific gate outcomes (session 0, forced denials) go
+/// through [`run_with_guard`] instead.
 fn run_with(args: &[String], restore: impl FnOnce() -> i32 + Send + 'static) -> i32 {
+    run_with_guard(args, restore, crate::system_info::acquire_cleanup_guard)
+}
+
+/// [`run_with`] with the guard acquisition injected as well, so tests can
+/// drive every gate branch without hardware or a faked session.
+fn run_with_guard(
+    args: &[String],
+    restore: impl FnOnce() -> i32 + Send + 'static,
+    acquire_guard: impl FnOnce() -> Result<SingleInstanceGuard, CleanupGuardDenied>,
+) -> i32 {
     let force = force_requested(args);
-    // The gate runs before *any* EC contact: the GUI owns the EC dispatcher,
-    // and an uncoordinated second writer would violate the single-writer
-    // invariant. A failed or uncertain probe counts as "GUI running"
-    // (fail closed), so the only path to the EC without the mutex free is
-    // an explicit `--force`.
-    if !force && crate::system_info::gui_instance_running() {
-        // Explicit eprintln in addition to fallback_log so the refusal
-        // reaches stderr even when log initialization itself failed.
-        eprintln!(
-            "framework-crate: uninstall-cleanup refused: a running Framework Crate was \
-             detected (or its state could not be confirmed) and the EC must not be written \
-             from two processes. Quit Framework Crate from the tray first, or re-run with \
-             --force to override."
-        );
-        crate::fallback_log(
-            "uninstall-cleanup: refused - a running Framework Crate was detected (or its state \
-             could not be confirmed) and the EC must not be written from two processes. Quit \
-             Framework Crate from the tray first, or re-run with --force to override.",
-        );
-        return 1;
-    }
-    if force {
+    // The gate runs before *any* EC contact and stays held until `restore`
+    // has run: acquiring (not merely probing) the GUI's single-instance
+    // mutex means a GUI starting mid-cleanup loses its own single-instance
+    // race and exits, so the EC never gains a second writer next to
+    // cleanup (no probe-then-write window). A held mutex, any failed
+    // acquire, and a session that cannot confirm the GUI state (session 0
+    // cannot see the user's `Local\` namespace) all refuse the run (fail
+    // closed); only an explicit `--force` skips the gate entirely.
+    let _guard = if force {
         crate::fallback_log("uninstall-cleanup: --force given; running-GUI gate bypassed");
-    }
+        // Informational only: --force is the approved blind bypass, but if
+        // a GUI is (or may be) running the operator should know the restore
+        // may race it. Zero-side-effect probe, never gates.
+        if crate::system_info::gui_instance_running() {
+            crate::fallback_log(
+                "uninstall-cleanup: --force in effect; a running Framework Crate was detected \
+                 (or its state could not be confirmed)",
+            );
+        }
+        None
+    } else {
+        match acquire_guard() {
+            Ok(guard) => Some(guard),
+            Err(denied) => {
+                // Explicit eprintln in addition to fallback_log so the refusal
+                // reaches stderr even when log initialization itself failed.
+                eprintln!(
+                    "framework-crate: uninstall-cleanup refused: a running Framework Crate was \
+                     detected (or its state could not be confirmed) and the EC must not be \
+                     written from two processes. Quit Framework Crate from the tray first, or \
+                     re-run with --force to override."
+                );
+                crate::fallback_log(
+                    "uninstall-cleanup: refused - a running Framework Crate was detected (or \
+                     its state could not be confirmed) and the EC must not be written from two \
+                     processes. Quit Framework Crate from the tray first, or re-run with \
+                     --force to override.",
+                );
+                match denied {
+                    CleanupGuardDenied::SessionZero => {
+                        eprintln!(
+                            "framework-crate: this process runs in session 0, where the GUI's \
+                             instance state cannot be confirmed from here."
+                        );
+                        crate::fallback_log(
+                            "uninstall-cleanup: running in session 0; the GUI instance state \
+                             cannot be confirmed from this session",
+                        );
+                    }
+                    CleanupGuardDenied::AcquireFailed(e) => crate::fallback_log(&format!(
+                        "uninstall-cleanup: single-instance guard could not be acquired: {e}"
+                    )),
+                    CleanupGuardDenied::AlreadyHeld => {}
+                }
+                return 1;
+            }
+        }
+    };
     crate::fallback_log("uninstall-cleanup: start");
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -74,6 +125,12 @@ fn run_with(args: &[String], restore: impl FnOnce() -> i32 + Send + 'static) -> 
             1
         }
     };
+    // `_guard` lives until this function returns, i.e. until the worker has
+    // sent its result: every EC write inside `restore` happened while the
+    // mutex was held. On the timeout path the worker may still run; the
+    // guard is dropped on return here (RAII closes the mutex handle), and
+    // `std::process::exit` in `main.rs` follows within a few instructions,
+    // which is also what ends a still-running worker.
     crate::fallback_log(&format!("uninstall-cleanup: done rc={rc}"));
     rc
 }
@@ -204,6 +261,27 @@ mod tests {
     }
 
     #[test]
+    fn run_refuses_in_session_zero_without_touching_ec() {
+        // The injected gate stands in for the session-0 self-refusal; it
+        // never touches the mutex, so no serialisation lock is needed.
+        let ec_backend_called = Arc::new(AtomicBool::new(false));
+        let probe_flag = ec_backend_called.clone();
+        let rc = run_with_guard(
+            &args_of(&["--uninstall-cleanup"]),
+            move || {
+                probe_flag.store(true, Ordering::SeqCst);
+                0
+            },
+            || Err(CleanupGuardDenied::SessionZero),
+        );
+        assert_ne!(rc, 0, "session 0 must exit with a non-zero code");
+        assert!(
+            !ec_backend_called.load(Ordering::SeqCst),
+            "the session-0 refusal must happen before any EC backend call"
+        );
+    }
+
+    #[test]
     fn force_bypasses_gate_and_runs_restore_once() {
         // Its mutex hold is observable to the sibling probe/refusal tests,
         // so it takes the same serialisation lock even though --force makes
@@ -223,5 +301,71 @@ mod tests {
             "--force must reach the restore step"
         );
         assert_eq!(rc, 7, "the injected restore result must pass through");
+    }
+
+    #[test]
+    fn force_never_acquires_the_guard() {
+        // --force is the approved full bypass: the injected gate would
+        // panic if the force path touched it at all.
+        let rc = run_with_guard(
+            &args_of(&["--uninstall-cleanup", "--force"]),
+            || 3,
+            || panic!("--force must not acquire the cleanup guard"),
+        );
+        assert_eq!(rc, 3, "--force must pass through even past a dead gate");
+    }
+
+    #[test]
+    fn guard_is_held_while_restore_runs_and_released_after() {
+        // Guard lifecycle: across the whole restore phase (the EC writes)
+        // the acquired guard must keep the GUI's probe and its own acquire
+        // losing; once run_with returns, the next acquire must win.
+        let _serial = crate::system_info::SINGLE_INSTANCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = match crate::system_info::acquire_cleanup_guard() {
+            Ok(guard) => guard,
+            Err(CleanupGuardDenied::SessionZero) => {
+                eprintln!("skipping: test process runs in session 0");
+                return;
+            }
+            Err(CleanupGuardDenied::AlreadyHeld | CleanupGuardDenied::AcquireFailed(_)) => {
+                eprintln!("skipping: the real GUI holds the single-instance mutex");
+                return;
+            }
+        };
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let observe = observed.clone();
+        let rc = run_with_guard(
+            &args_of(&["--uninstall-cleanup"]),
+            move || {
+                // Stands in for the EC writes: while they run, the mutex
+                // must stay held exactly like a running GUI holds it.
+                let probe_running = crate::system_info::gui_instance_running();
+                let reacquire_denied = crate::system_info::acquire_cleanup_guard().is_err();
+                *observe.lock().unwrap() = Some((probe_running, reacquire_denied));
+                0
+            },
+            move || Ok(guard),
+        );
+        let Some((probe_running, reacquire_denied)) = *observed.lock().unwrap() else {
+            panic!("the restore step must have run and observed the guard");
+        };
+        assert_eq!(rc, 0, "an acquired guard must let the restore run");
+        assert!(
+            probe_running,
+            "the guard must report as a running GUI during the restore"
+        );
+        assert!(
+            reacquire_denied,
+            "a second acquire must be refused during the restore"
+        );
+        // run_with returned, so its guard binding dropped: a GUI can win
+        // again. (Same environment assumption as the skip above: no real
+        // GUI may launch inside this window.)
+        assert!(
+            crate::system_info::acquire_cleanup_guard().is_ok(),
+            "returning from the cleanup run must release the mutex"
+        );
     }
 }

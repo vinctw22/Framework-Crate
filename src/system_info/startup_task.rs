@@ -8,7 +8,9 @@ use super::to_wide;
 use std::os::windows::process::CommandExt;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+};
 
 pub(super) const STARTUP_TASK_NAME: &str = "FrameworkCrate";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -16,8 +18,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// Single source of truth for the single-instance mutex name.
 ///
 /// The GUI's [`SingleInstanceGuard`] and the `--uninstall-cleanup`
-/// running-GUI gate (via [`gui_instance_running`]) must agree on this
-/// exact string. `framework-crate.iss` repeats it as the `AppMutex`
+/// running-GUI gate (via [`gui_instance_running`] and
+/// [`acquire_cleanup_guard`]) must agree on this exact string.
+/// `framework-crate.iss` repeats it as the `AppMutex`
 /// literal (out of scope for this change); if this value ever changes, the
 /// `.iss` must be changed in the same release or Setup's close-the-app
 /// prompt silently stops working.
@@ -27,27 +30,19 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// SeCreateGlobalPrivilege (see `acquire_single_instance` in `main.rs`).
 pub const SINGLE_INSTANCE_MUTEX: &str = "Local\\FrameworkCrateSingleInstance";
 
-/// Whether a running GUI instance currently holds [`SINGLE_INSTANCE_MUTEX`].
-///
-/// Probes with `OpenMutexW` and a zero access mask: the call requests no
-/// rights, so — unlike `CreateMutexW` — it never creates the object (a probe
-/// that briefly brought the name to life would make a GUI starting inside
-/// that window exit as "already running") and never takes ownership or
-/// waits. A successful open means the object exists, i.e. a GUI holds it.
-/// Only `ERROR_FILE_NOT_FOUND` means "definitely not running"; every other
-/// failure (access denied, handle exhaustion, type mismatch) reports the
-/// GUI as running so callers fail closed and refuse the EC write.
-///
-/// Scope caveat: `Local\` is per-session, so this is only valid for callers
-/// that share the GUI's session (the interactive uninstaller's cleanup, or a
-/// manual same-session run). A session 0 SYSTEM process cannot see a user
-/// session's mutex; do not call this from the sign-out handover without a
-/// cross-session-capable variant.
-pub fn gui_instance_running() -> bool {
+/// Whether the named mutex object exists in the caller's session, probed
+/// with `OpenMutexW` and a zero access mask: the call requests no rights,
+/// so — unlike `CreateMutexW` — it never creates the object (a probe that
+/// briefly brought the name to life would make a GUI starting inside that
+/// window exit as "already running"), never takes ownership, and never
+/// waits. Only `ERROR_FILE_NOT_FOUND` means "definitely absent"; every
+/// other failure (access denied, handle exhaustion, type mismatch) reports
+/// the object as present so callers fail closed.
+fn mutex_probe(name: &str) -> bool {
     use windows_sys::Win32::System::Threading::OpenMutexW;
     const ERROR_FILE_NOT_FOUND: u32 = 2;
 
-    let wide = to_wide(SINGLE_INSTANCE_MUTEX);
+    let wide = to_wide(name);
     // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the
     // call; the returned handle (if any) is closed immediately below and
     // is never dereferenced.
@@ -63,6 +58,59 @@ pub fn gui_instance_running() -> bool {
     true
 }
 
+/// Session id of the calling process, or `None` when the OS refused to
+/// report it.
+fn current_session_id() -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session_id: u32 = 0;
+    // SAFETY: GetCurrentProcessId returns the id of this very process, so
+    // ProcessIdToSessionId is called about the caller itself; the out
+    // pointer is a local u32 that outlives the call.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
+    (ok != 0).then_some(session_id)
+}
+
+/// Whether this process cannot confirm the GUI's instance state through a
+/// same-session probe, failing closed.
+///
+/// `Local\` named objects live in the caller's session namespace, so a
+/// process running in session 0 (a SYSTEM service, a remote-management
+/// context) cannot see an interactive session's single-instance mutex:
+/// "mutex absent" there would be a false negative that opens the EC write
+/// path next to a running GUI. Session 0 therefore always answers "cannot
+/// confirm". Failing to read our own session id is treated the same way —
+/// an unconfirmable state must never be mistaken for "no GUI".
+fn cannot_confirm_local_session() -> bool {
+    current_session_id().is_none_or(|id| id == 0)
+}
+
+/// [`gui_instance_running`] with the session detection and mutex name
+/// injected, so tests can cover the session-0 rule and arbitrary names
+/// without moving the process between sessions or faking global state.
+fn gui_instance_running_in_session(is_session_zero: bool, name: &str) -> bool {
+    // Short-circuit: in an unconfirmable session the probe result means
+    // nothing, so it must not even run.
+    is_session_zero || mutex_probe(name)
+}
+
+/// Whether a running GUI instance currently holds [`SINGLE_INSTANCE_MUTEX`]
+/// — or cannot be ruled out, failing closed.
+///
+/// Probes with [`mutex_probe`]; a successful open means the object exists,
+/// i.e. a GUI holds it, and only `ERROR_FILE_NOT_FOUND` means "definitely
+/// not running". Every failure to confirm reports the GUI as running so
+/// callers refuse the EC write.
+///
+/// Session rule: callers that share the GUI's session (the interactive
+/// uninstaller's cleanup, a manual same-session run) get the probe answer;
+/// a session 0 process — which cannot see the user session's `Local\`
+/// object — is refused outright (see [`cannot_confirm_local_session`]).
+/// Do not call this from the sign-out handover without a
+/// cross-session-capable variant (frozen note in `handover.rs`).
+pub fn gui_instance_running() -> bool {
+    gui_instance_running_in_session(cannot_confirm_local_session(), SINGLE_INSTANCE_MUTEX)
+}
+
 /// Serialises the tests that create, hold, or probe
 /// [`SINGLE_INSTANCE_MUTEX`] (this module plus the cleanup-gate tests).
 ///
@@ -72,6 +120,8 @@ pub fn gui_instance_running() -> bool {
 /// asserted "mutex held" without this lock could race the first holder
 /// dropping its guard and turn the probe false. Holding a process-wide
 /// lock across those tests makes the held-state assertions deterministic.
+/// Tests that inject the session flag or operate on unique test-only mutex
+/// names never touch the shared object and skip this lock.
 #[cfg(test)]
 pub(crate) static SINGLE_INSTANCE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -122,6 +172,75 @@ impl SingleInstanceGuard {
         }
         Ok(Some(Self { _handle: handle }))
     }
+}
+
+/// Why [`acquire_cleanup_guard`] refused to hand out the cleanup guard.
+#[derive(Debug)]
+pub enum CleanupGuardDenied {
+    /// This process runs in session 0, or its own session id could not be
+    /// read, so the GUI's per-session mutex cannot be confirmed either way.
+    SessionZero,
+    /// Another holder — normally the GUI, possibly another cleanup run —
+    /// already owns the mutex.
+    AlreadyHeld,
+    /// The OS refused the acquire outright (e.g. `ERROR_ACCESS_DENIED`
+    /// against a mutex an elevated GUI owns, or handle exhaustion).
+    /// Fail-closed: treated exactly like a refusal, never like "free".
+    AcquireFailed(std::io::Error),
+}
+
+/// [`acquire_cleanup_guard`] with the session detection and mutex name
+/// injected, so tests can cover every branch deterministically without
+/// touching the shared GUI mutex or faking a session.
+fn acquire_guard_in_session(
+    is_session_zero: bool,
+    name: &str,
+) -> Result<SingleInstanceGuard, CleanupGuardDenied> {
+    if is_session_zero {
+        return Err(CleanupGuardDenied::SessionZero);
+    }
+    match SingleInstanceGuard::acquire(name) {
+        // Only *creating* the mutex (no ERROR_ALREADY_EXISTS) counts as
+        // owning the guard; see SingleInstanceGuard::acquire.
+        Ok(Some(guard)) => Ok(guard),
+        // The object existed before this call — someone else holds it.
+        Ok(None) => Err(CleanupGuardDenied::AlreadyHeld),
+        Err(e) => Err(CleanupGuardDenied::AcquireFailed(e)),
+    }
+}
+
+/// Acquire [`SINGLE_INSTANCE_MUTEX`] as a held guard for `--uninstall-cleanup`.
+///
+/// This replaces the earlier probe-only gate, which closed its probe handle
+/// before touching the EC: a GUI starting in the window between probe and
+/// write created a second EC writer — exactly the scenario the gate exists
+/// to prevent. Acquisition has no window: `CreateMutexW` decides atomically
+/// and only the creating handle wins. While the guard lives, a starting GUI
+/// observes `ERROR_ALREADY_EXISTS` in its own single-instance acquire and
+/// exits (see `acquire_single_instance` in `main.rs`: `Ok(None)` logs,
+/// optionally signals the running instance, and exits 0), so the EC never
+/// gains a second writer mid-cleanup.
+///
+/// Fail-closed rules:
+/// - `AlreadyHeld` -> refuse; the GUI (or another holder) is running.
+/// - Any OS error -> `AcquireFailed` -> refuse. This deliberately covers
+///   `ERROR_ACCESS_DENIED`: cross-integrity visibility of a mutex created
+///   by an elevated (High IL) GUI was verified empirically with the old
+///   zero-mask probe, but `CreateMutexW` needs more rights than the probe
+///   and can be denied against that object. Denial still proves the name is
+///   not free, so it must deny the guard the same way. No access rights
+///   beyond what `SingleInstanceGuard::acquire` already requests are
+///   assumed.
+/// - Session 0 (or unreadable session id) -> refuse, because session 0
+///   cannot see the user's `Local\` namespace, so nothing observed there
+///   confirms the GUI is absent (see [`cannot_confirm_local_session`]).
+///
+/// The returned guard releases the mutex when dropped. Callers must keep it
+/// alive until every EC write has finished (RAII; no timed early release).
+/// `--force` bypasses this function entirely at the call site — the approved
+/// escape hatch stays the caller's decision, so nothing here acts on it.
+pub fn acquire_cleanup_guard() -> Result<SingleInstanceGuard, CleanupGuardDenied> {
+    acquire_guard_in_session(cannot_confirm_local_session(), SINGLE_INSTANCE_MUTEX)
 }
 
 /// Whether app is registered to launch at startup via scheduled task.
@@ -1310,6 +1429,98 @@ mod tests {
         // race the developer's own GUI or sibling tests, so it is omitted.
         let _hold = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX);
         assert!(gui_instance_running());
+    }
+
+    /// A mutex name unique to this test process and call. Tests that use it
+    /// exercise the real acquire/probe semantics without racing the real
+    /// GUI, sibling tests, or needing the serialisation lock.
+    fn unique_test_mutex(tag: &str) -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        format!(
+            "Local\\FrameworkCrateTestMutex.{}.{}.{}",
+            std::process::id(),
+            tag,
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[test]
+    fn session_zero_refuses_without_probing_or_creating() {
+        // Injected session flag only: no global state is faked, and the
+        // unique name must not be created by either refusal path.
+        let name = unique_test_mutex("session-zero");
+        assert!(gui_instance_running_in_session(true, &name));
+        assert!(matches!(
+            acquire_guard_in_session(true, &name),
+            Err(CleanupGuardDenied::SessionZero)
+        ));
+        assert!(!mutex_probe(&name), "refusals must not create the mutex");
+    }
+
+    #[test]
+    fn cleanup_guard_blocks_probes_until_dropped() {
+        // Lifecycle on a private mutex name: deterministic, and models
+        // exactly what the GUI sees while cleanup holds the real name —
+        // its probe and its own CreateMutexW race both lose.
+        let name = unique_test_mutex("lifecycle");
+        let guard = acquire_guard_in_session(false, &name).expect("unique name must be free");
+        assert!(mutex_probe(&name), "the guard must keep the mutex alive");
+        assert!(
+            gui_instance_running_in_session(false, &name),
+            "a GUI probe must see the guard as a running instance"
+        );
+        assert!(
+            matches!(
+                acquire_guard_in_session(false, &name),
+                Err(CleanupGuardDenied::AlreadyHeld)
+            ),
+            "a second acquire must be refused while the guard lives"
+        );
+        // The session rule takes precedence even while held: fail closed
+        // before doing any work.
+        assert!(matches!(
+            acquire_guard_in_session(true, &name),
+            Err(CleanupGuardDenied::SessionZero)
+        ));
+        drop(guard);
+        let again = acquire_guard_in_session(false, &name)
+            .expect("dropping the guard must release the mutex");
+        drop(again);
+    }
+
+    #[test]
+    fn acquire_cleanup_guard_real_mutex_lifecycle() {
+        // End-to-end on the shared name: self session-detection plus the
+        // GUI-visible hold/release cycle. Skips (not fails) where the
+        // environment cannot provide the normal starting state.
+        let _serial = SINGLE_INSTANCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = match acquire_cleanup_guard() {
+            Ok(guard) => guard,
+            Err(CleanupGuardDenied::SessionZero) => {
+                eprintln!("skipping: test process runs in session 0");
+                return;
+            }
+            Err(CleanupGuardDenied::AlreadyHeld | CleanupGuardDenied::AcquireFailed(_)) => {
+                eprintln!("skipping: the real GUI holds the single-instance mutex");
+                return;
+            }
+        };
+        assert!(
+            gui_instance_running(),
+            "the probe must report the guard as a running GUI"
+        );
+        assert!(
+            acquire_cleanup_guard().is_err(),
+            "a second acquire must be refused while the guard lives"
+        );
+        drop(guard);
+        assert!(
+            acquire_cleanup_guard().is_ok(),
+            "dropping the guard must let the next acquire win"
+        );
     }
 
     #[test]
