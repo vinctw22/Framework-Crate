@@ -1590,16 +1590,58 @@ mod tests {
         // End-to-end on the shared name: self session-detection plus the
         // GUI-visible hold/release cycle. Skips (not fails) where the
         // environment cannot provide the normal starting state.
+        //
+        // A runner that deliberately hosts this test in a real session 0
+        // (a CI service context) sets FRAMEWORK_EXPECT_SESSION_ZERO=1,
+        // which turns the session-0 skip below into an assertion: the
+        // guard must self-refuse there, and acquiring must *not* succeed
+        // when the runner believes it is session 0. Without that env var
+        // the skip behaviour is unchanged.
+        let expect_session_zero =
+            std::env::var_os("FRAMEWORK_EXPECT_SESSION_ZERO").is_some_and(|v| v == "1");
         let _serial = SINGLE_INSTANCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let guard = match acquire_cleanup_guard() {
-            Ok(guard) => guard,
+            Ok(guard) => {
+                assert!(
+                    !expect_session_zero,
+                    "FRAMEWORK_EXPECT_SESSION_ZERO=1 demands the session-0 self-refusal, \
+                     but acquiring the guard succeeded (session id {:?})",
+                    current_session_id()
+                );
+                guard
+            }
             Err(CleanupGuardDenied::SessionZero) => {
+                if expect_session_zero {
+                    // The expected outcome for a session-0 runner: the
+                    // refusal is the assertion, and the hold/release cycle
+                    // below needs an interactive session, so stop here.
+                    // Requiring a readable id of 0 keeps a merely
+                    // unreadable session from passing as a real session 0.
+                    assert_eq!(
+                        current_session_id(),
+                        Some(0),
+                        "FRAMEWORK_EXPECT_SESSION_ZERO=1 requires a readable session id of 0"
+                    );
+                    eprintln!("observed the expected session-0 self-refusal");
+                    return;
+                }
                 eprintln!("skipping: test process runs in session 0");
                 return;
             }
-            Err(CleanupGuardDenied::AlreadyHeld | CleanupGuardDenied::AcquireFailed(_)) => {
+            Err(
+                denied @ (CleanupGuardDenied::AlreadyHeld | CleanupGuardDenied::AcquireFailed(_)),
+            ) => {
+                // Session-0 detection runs before any mutex contact, so a
+                // real session-0 runner can only ever observe SessionZero.
+                // Reaching here while the runner claims session 0 means the
+                // claim is false: fail loudly rather than skip to green.
+                assert!(
+                    !expect_session_zero,
+                    "FRAMEWORK_EXPECT_SESSION_ZERO=1 demands the session-0 self-refusal, \
+                     but acquiring failed for a non-session reason: {denied:?}"
+                );
                 eprintln!("skipping: the real GUI holds the single-instance mutex");
                 return;
             }

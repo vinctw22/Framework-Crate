@@ -328,16 +328,48 @@ mod tests {
         // Guard lifecycle: across the whole restore phase (the EC writes)
         // the acquired guard must keep the GUI's probe and its own acquire
         // losing; once run_with returns, the next acquire must win.
+        // Same env-gate discipline as `acquire_cleanup_guard_real_mutex_lifecycle`
+        // in the startup-task tests: a runner that deliberately hosts this
+        // test in a real session 0 (FRAMEWORK_EXPECT_SESSION_ZERO=1) must
+        // see the self-refusal, never a silent skip. Without that env var
+        // the skip behaviour is unchanged.
+        let expect_session_zero =
+            std::env::var_os("FRAMEWORK_EXPECT_SESSION_ZERO").is_some_and(|v| v == "1");
         let _serial = crate::system_info::SINGLE_INSTANCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let guard = match crate::system_info::acquire_cleanup_guard() {
-            Ok(guard) => guard,
+            Ok(guard) => {
+                assert!(
+                    !expect_session_zero,
+                    "FRAMEWORK_EXPECT_SESSION_ZERO=1 demands the session-0 self-refusal, \
+                     but acquiring the guard succeeded"
+                );
+                guard
+            }
             Err(CleanupGuardDenied::SessionZero) => {
+                if expect_session_zero {
+                    // The refusal is the expected outcome here too; the
+                    // lifecycle below needs an interactive session, so
+                    // stop here.
+                    eprintln!("observed the expected session-0 self-refusal");
+                    return;
+                }
                 eprintln!("skipping: test process runs in session 0");
                 return;
             }
-            Err(CleanupGuardDenied::AlreadyHeld | CleanupGuardDenied::AcquireFailed(_)) => {
+            Err(
+                denied @ (CleanupGuardDenied::AlreadyHeld | CleanupGuardDenied::AcquireFailed(_)),
+            ) => {
+                // Session-0 detection runs before any mutex contact, so a
+                // real session-0 runner can only ever observe SessionZero.
+                // Reaching here while the runner claims session 0 means the
+                // claim is false: fail loudly rather than skip to green.
+                assert!(
+                    !expect_session_zero,
+                    "FRAMEWORK_EXPECT_SESSION_ZERO=1 demands the session-0 self-refusal, \
+                     but acquiring failed for a non-session reason: {denied:?}"
+                );
                 eprintln!("skipping: the real GUI holds the single-instance mutex");
                 return;
             }
