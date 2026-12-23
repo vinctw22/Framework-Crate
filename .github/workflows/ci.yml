@@ -58,6 +58,134 @@ jobs:
         # eprintln, and captured output is discarded for passing tests.
         run: cargo test --locked --verbose -- --nocapture
 
+      # Runs the cleanup guard's self-refusal test inside a real session 0.
+      # A service started by the SCM is the only session-0 host a CI runner
+      # can offer. Service hosts give the test harness no stdout, and the
+      # SCM reports a start timeout instead of an exit code, so the test
+      # itself writes its verdict to a sentinel file that this step polls.
+      # This step is the diagnosis on failure: timeouts print the service
+      # configuration, live state, and the machine environment before the
+      # step goes red.
+      - name: Session-0 guard test in a real session 0
+        shell: pwsh
+        run: |
+          $svc = 'FrameworkCrateS0Test'
+          $testName = 'system_info::startup_task::tests::acquire_cleanup_guard_real_mutex_lifecycle'
+          $sentinel = Join-Path $env:RUNNER_TEMP 'framework-crate-s0-verdict.txt'
+          Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+
+          # Locate the test executable that actually contains the target
+          # test instead of assuming a lib/bin layout: ask cargo which
+          # executables it built, then ask each candidate what it lists.
+          $messages = & cargo test --locked --all-targets --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test --no-run failed with exit code $LASTEXITCODE"
+          }
+          $candidates = @($messages |
+            ForEach-Object {
+              try { ($_ | ConvertFrom-Json).executable } catch { $null }
+            } |
+            Where-Object { $_ } |
+            Sort-Object -Unique)
+          $target = $null
+          foreach ($candidate in $candidates) {
+            $listing = & "$candidate" --list 2>&1
+            if ($LASTEXITCODE -eq 0 -and ($listing -join "`n").Contains($testName)) {
+              $target = $candidate
+              break
+            }
+          }
+          if (-not $target) {
+            throw "test $testName was not found in any test executable built by cargo"
+          }
+          Write-Output "test executable: $target"
+
+          # The harness is not a service image: the SCM start attempt is
+          # expected to time out (error 1053) while the test process itself
+          # runs. Only the sentinel content decides the verdict, so every
+          # path that cannot produce 'session-0-ok' fails this step.
+          try {
+            # The SCM composes a service environment from the machine block,
+            # not from this shell's process block, so both handoff variables
+            # must be Machine-scoped; the finally clears them on every path.
+            [Environment]::SetEnvironmentVariable('FRAMEWORK_EXPECT_SESSION_ZERO', '1', 'Machine')
+            [Environment]::SetEnvironmentVariable('FRAMEWORK_S0_RESULT_FILE', $sentinel, 'Machine')
+
+            $binPath = "`"$target`" --exact $testName --test-threads=1"
+            $created = & sc.exe create $svc binPath= $binPath 2>&1
+            Write-Output ($created -join "`n")
+            if ($LASTEXITCODE -ne 0) {
+              throw "sc.exe create failed with exit code $LASTEXITCODE"
+            }
+
+            $started = & sc.exe start $svc 2>&1
+            Write-Output "sc.exe start exit code $LASTEXITCODE (a 1053-style failure is expected)"
+            Write-Output ($started -join "`n")
+
+            $verdict = $null
+            $deadline = (Get-Date).AddSeconds(120)
+            while ((Get-Date) -lt $deadline) {
+              if (Test-Path -LiteralPath $sentinel) {
+                try {
+                  $verdict = [IO.File]::ReadAllText($sentinel).Trim()
+                  break
+                } catch {
+                  # The file may be caught mid-write; keep polling until
+                  # the deadline, where a missing verdict still fails.
+                }
+              }
+              Start-Sleep -Seconds 1
+            }
+            if ($null -eq $verdict) {
+              # A missing verdict names every suspect at once: whether the
+              # service exists, whether it ran, and whether the machine
+              # environment actually carries the values the test resolves.
+              $qc = & sc.exe qc $svc 2>&1
+              $state = & sc.exe query $svc 2>&1
+              $expect = [Environment]::GetEnvironmentVariable('FRAMEWORK_EXPECT_SESSION_ZERO', 'Machine')
+              $resultFile = [Environment]::GetEnvironmentVariable('FRAMEWORK_S0_RESULT_FILE', 'Machine')
+              $lines = @(
+                "no session-0 verdict within 120s at $sentinel",
+                "--- sc.exe qc $svc ---",
+                ($qc -join "`n"),
+                "--- sc.exe query $svc ---",
+                ($state -join "`n"),
+                "--- machine environment ---",
+                "FRAMEWORK_EXPECT_SESSION_ZERO=$expect",
+                "FRAMEWORK_S0_RESULT_FILE=$resultFile"
+              )
+              throw ($lines -join "`n")
+            }
+            if ($verdict -ne 'session-0-ok') {
+              throw "session-0 guard test reported '$verdict' instead of 'session-0-ok'"
+            }
+            Write-Output "session-0 guard test reported '$verdict'"
+          } finally {
+            # Cleanup runs on every exit path, records its own failures, and
+            # must never mask the primary one or block the next step.
+            try {
+              $deleted = & sc.exe delete $svc 2>&1
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "cleanup: sc.exe delete exit $LASTEXITCODE : $($deleted -join ' ')"
+              }
+            } catch {
+              Write-Output "cleanup: sc.exe delete failed: $_"
+            }
+            try {
+              [Environment]::SetEnvironmentVariable('FRAMEWORK_EXPECT_SESSION_ZERO', $null, 'Machine')
+              [Environment]::SetEnvironmentVariable('FRAMEWORK_S0_RESULT_FILE', $null, 'Machine')
+            } catch {
+              Write-Output "cleanup: machine environment reset failed: $_"
+            }
+            try {
+              if (Test-Path -LiteralPath $sentinel) {
+                Remove-Item -LiteralPath $sentinel -Force -ErrorAction Stop
+              }
+            } catch {
+              Write-Output "cleanup: sentinel removal failed: $_"
+            }
+          }
+
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 

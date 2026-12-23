@@ -1585,6 +1585,36 @@ mod tests {
         drop(again);
     }
 
+    /// Serialises every read and mutation of `FRAMEWORK_S0_RESULT_FILE`,
+    /// the sentinel path consumed by [`record_session_zero_verdict`].
+    ///
+    /// Lock order: this lock is taken alone (the sentinel test) or while
+    /// `SINGLE_INSTANCE_TEST_LOCK` is already held (the two wires inside
+    /// `acquire_cleanup_guard_real_mutex_lifecycle`), never the reverse,
+    /// so the two locks cannot form a cycle.
+    static S0_SENTINEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Writes a one-shot verdict string for a service-style test runner.
+    ///
+    /// A service host gives the harness no stdout and the SCM reports a
+    /// start timeout instead of an exit code, so a CI executor that hosts
+    /// `acquire_cleanup_guard_real_mutex_lifecycle` in a real session 0
+    /// cannot read libtest's result directly: when FRAMEWORK_S0_RESULT_FILE
+    /// names a non-empty path, the status string lands there verbatim and
+    /// the executor polls that file. Callers hold `S0_SENTINEL_TEST_LOCK`.
+    /// An unset or empty path, and any write failure, stay silent on
+    /// purpose: the missing sentinel is itself the failure signal the
+    /// executor waits on. This is harness plumbing for that executor, not
+    /// a production surface.
+    fn record_session_zero_verdict(status: &str) {
+        let Some(path) =
+            std::env::var_os("FRAMEWORK_S0_RESULT_FILE").filter(|value| !value.is_empty())
+        else {
+            return;
+        };
+        let _ = std::fs::write(path, status);
+    }
+
     #[test]
     fn acquire_cleanup_guard_real_mutex_lifecycle() {
         // End-to-end on the shared name: self session-detection plus the
@@ -1596,7 +1626,9 @@ mod tests {
         // which turns the session-0 skip below into an assertion: the
         // guard must self-refuse there, and acquiring must *not* succeed
         // when the runner believes it is session 0. Without that env var
-        // the skip behaviour is unchanged.
+        // the skip behaviour is unchanged. Both session-0 exits also
+        // record a sentinel verdict for the service-style executor that
+        // cannot see the harness result any other way.
         let expect_session_zero =
             std::env::var_os("FRAMEWORK_EXPECT_SESSION_ZERO").is_some_and(|v| v == "1");
         let _serial = SINGLE_INSTANCE_TEST_LOCK
@@ -1625,8 +1657,20 @@ mod tests {
                         "FRAMEWORK_EXPECT_SESSION_ZERO=1 requires a readable session id of 0"
                     );
                     eprintln!("observed the expected session-0 self-refusal");
+                    let _sentinel = S0_SENTINEL_TEST_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    record_session_zero_verdict("session-0-ok\n");
                     return;
                 }
+                // Session 0 without the expectation variable: normal skip
+                // locally, but for a service-hosted run it means the gate
+                // never reached the process, so record that self-diagnosis
+                // for the executor polling the sentinel.
+                let _sentinel = S0_SENTINEL_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                record_session_zero_verdict("skipped-without-env\n");
                 eprintln!("skipping: test process runs in session 0");
                 return;
             }
@@ -1659,6 +1703,67 @@ mod tests {
             acquire_cleanup_guard().is_ok(),
             "dropping the guard must let the next acquire win"
         );
+    }
+
+    #[test]
+    fn s0_verdict_sentinel_writes_verbatim_and_stays_quiet_without_path() {
+        let _serial = S0_SENTINEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("verdict.txt");
+        let prev = std::env::var_os("FRAMEWORK_S0_RESULT_FILE");
+        // SAFETY: FRAMEWORK_S0_RESULT_FILE has exactly one reader,
+        // record_session_zero_verdict, and every reader and writer of the
+        // variable (this test and the two wires inside
+        // acquire_cleanup_guard_real_mutex_lifecycle) holds
+        // S0_SENTINEL_TEST_LOCK across the access, so no concurrent test
+        // observes a half-applied mutation. std::env locks all access on
+        // Windows, and a concurrent spawn only inherits an env snapshot.
+        unsafe {
+            std::env::set_var("FRAMEWORK_S0_RESULT_FILE", &file);
+        }
+        record_session_zero_verdict("session-0-ok\n");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"session-0-ok\n",
+            "the verdict must land verbatim"
+        );
+        record_session_zero_verdict("skipped-without-env\n");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"skipped-without-env\n",
+            "a later verdict must fully replace the earlier one"
+        );
+        // Unset, empty, and unwritable paths must all be quiet no-ops: a
+        // panic or a stray file here would defeat the fail-loud contract
+        // the CI executor relies on.
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
+        unsafe {
+            std::env::remove_var("FRAMEWORK_S0_RESULT_FILE");
+        }
+        record_session_zero_verdict("session-0-ok\n");
+        unsafe {
+            std::env::set_var("FRAMEWORK_S0_RESULT_FILE", "");
+        }
+        record_session_zero_verdict("session-0-ok\n");
+        let ghost = dir.path().join("missing-dir").join("verdict.txt");
+        unsafe {
+            std::env::set_var("FRAMEWORK_S0_RESULT_FILE", &ghost);
+        }
+        record_session_zero_verdict("session-0-ok\n");
+        assert!(!ghost.exists(), "a failed write must stay silent");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            before,
+            "without a usable path the helper must not touch the filesystem"
+        );
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("FRAMEWORK_S0_RESULT_FILE", v),
+                None => std::env::remove_var("FRAMEWORK_S0_RESULT_FILE"),
+            }
+        }
     }
 
     #[test]
