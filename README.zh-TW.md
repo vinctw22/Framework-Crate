@@ -448,13 +448,13 @@ cargo run --release
 
 本專案以 AI coding agent 協助開發（pair-programming／review／refactor）。設計決策、硬體行為與 release 由維護者審查與負責。
 
-MSRV：Rust **1.99.1**（由 CI 的 `msrv` job 以 `cargo +1.99.1 check --locked --all-targets` 驗證）。一般開發與 release build 使用 `rust-toolchain.toml` 釘住的 **1.100.0**。
+MSRV：Rust **1.99.1**（由 CI 的 `msrv` job 以 `cargo +1.99.1 check --locked --all-targets` 驗證）。一般開發與 release build 使用 `rust-toolchain.toml` 釘住的 **1.100.1**。
 
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-# 一次性：cargo install cargo-audit --version 0.22.2 --locked
+# 一次性：cargo install cargo-audit --version 0.23.0 --locked
 cargo audit
 # 長時間 EC dispatcher soak（隨機操作 + quit storm，20000 次約 2 分鐘）
 EC_SOAK_ITERS=20000 cargo test --locked --release ec_serial

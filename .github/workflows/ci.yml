@@ -64,9 +64,67 @@ jobs:
       - name: Audit dependencies
         # Pinned deliberately: unpinned installs drift with upstream and can
         # break the pipeline (or worse) without a local change. Bump by hand.
+        shell: pwsh
         run: |
           cargo install cargo-audit --version 0.23.0 --locked
           cargo audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Waiver/version binding. cargo-audit's ignore list has no version
+          # field, so a lockfile change that moves a waived crate to a new
+          # version (or drops it) would keep being ignored silently. Every
+          # audit.toml entry therefore carries a `# <crate> <version> until`
+          # fact line; resolve each waived crate in the lockfile and fail on
+          # any drift or removal until the waiver is re-reviewed.
+          $factRe = '^\s*#\s*([A-Za-z0-9._-]+)\s+(\d+\.\d+\.\d+)\s+until\s+\S'
+          $idRe = '^\s*"(RUSTSEC-\d{4}-\d{4})"'
+          $waivers = @()
+          $pending = $null
+          foreach ($line in (Get-Content -LiteralPath audit.toml)) {
+            if ($line -match $factRe) {
+              if ($pending) {
+                throw "audit.toml: two fact lines ($($pending.crate) and $($Matches[1])) precede one advisory id"
+              }
+              $pending = @{ crate = $Matches[1]; version = $Matches[2] }
+            } elseif ($line -match $idRe) {
+              if (-not $pending) {
+                throw "audit.toml: waiver $($Matches[1]) has no '# <crate> <version> until ...' fact line"
+              }
+              $waivers += @{ id = $Matches[1]; crate = $pending.crate; version = $pending.version }
+              $pending = $null
+            }
+          }
+          if (-not $waivers) { throw "audit.toml: no waivers parsed; refusing to gate on an empty list" }
+          # One graph read resolves every crate to its locked version(s);
+          # a crate may legitimately appear as several versions. --target
+          # all matches cargo-audit's lockfile-wide view: some waived chains
+          # are conditional dependencies of foreign targets (paste via the
+          # Apple-only Metal backend) and never show up in a host-only tree.
+          $tree = & cargo tree --locked --target all --prefix none --format '{p}'
+          if ($LASTEXITCODE -ne 0) { throw "cargo tree failed with exit code $LASTEXITCODE" }
+          $drifted = 0
+          foreach ($w in $waivers) {
+            # Node lines look like `paste v1.0.15 (proc-macro)`; capture only
+            # the version token.
+            $verRe = '^' + [regex]::Escape($w.crate) + ' v(\d[^\s]*)'
+            $actual = @($tree |
+              ForEach-Object { [regex]::Match($_, $verRe) } |
+              Where-Object { $_.Success } |
+              ForEach-Object { $_.Groups[1].Value } |
+              Sort-Object -Unique)
+            if ($actual.Count -eq 0) {
+              Write-Output "waiver $($w.id) pinned $($w.crate) $($w.version) but $($w.crate) is not in the dependency tree -- re-review and drop the waiver"
+              $drifted++
+              continue
+            }
+            $off = @($actual | Where-Object { $_ -ne $w.version })
+            if ($off.Count -gt 0) {
+              Write-Output "waiver $($w.id) pinned $($w.version) but lock has $($off -join ', ') -- re-review"
+              $drifted++
+            }
+          }
+          if ($drifted -gt 0) { exit 1 }
+          Write-Output "audit waivers match the lockfile ($($waivers.Count) waivers checked)"
 
       - name: Build release binary
         run: cargo build --locked --release --verbose

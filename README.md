@@ -453,13 +453,13 @@ cargo run --release
 
 This project is developed with AI coding agents (pair-programming / review / refactor assistance). Design decisions, hardware behavior, and releases are reviewed and owned by the maintainer.
 
-MSRV: Rust **1.99.1** (verified by the CI `msrv` job with `cargo +1.99.1 check --locked --all-targets`). Normal development and release builds use the pinned **1.100.0** toolchain from `rust-toolchain.toml`.
+MSRV: Rust **1.99.1** (verified by the CI `msrv` job with `cargo +1.99.1 check --locked --all-targets`). Normal development and release builds use the pinned **1.100.1** toolchain from `rust-toolchain.toml`.
 
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-# One-time: cargo install cargo-audit --version 0.22.2 --locked
+# One-time: cargo install cargo-audit --version 0.23.0 --locked
 cargo audit
 # Long-horizon EC dispatcher soak (randomized ops + quit storm, ~2 min at 20000 iterations)
 EC_SOAK_ITERS=20000 cargo test --locked --release ec_serial
