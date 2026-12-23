@@ -1689,9 +1689,11 @@ fn restore_backups(dir: &std::fs::File, backups: &[(String, String)]) {
 /// When all required modules are already present as non-empty regular files,
 /// the promotion finished: stale `.bak-*` files are discarded and the new set
 /// is kept. Otherwise the old set is restored from the newest backup for each
-/// module and abandoned `.new-*` files are dropped. Enumeration, metadata
-/// checks, renames and cleanup all stay relative to the pinned directory
-/// handle.
+/// module and abandoned `.new-*` files are dropped. Abandoned
+/// `integrity.json.tmp-*` marker temporaries are swept in both outcomes; they
+/// carry no trust role, so their removal is pure hygiene. Enumeration,
+/// metadata checks, renames and cleanup all stay relative to the pinned
+/// directory handle.
 ///
 /// `promote_modules` normally rolls back on handled errors. This covers the
 /// harder case where the process dies after the old files were renamed but
@@ -1705,7 +1707,17 @@ fn recover_module_backups(dir: &std::fs::File) -> Result<(), String> {
     };
     let mut backups: Vec<(String, String, i64)> = Vec::new();
     let mut temporaries: Vec<String> = Vec::new();
+    let marker_temp_prefix = format!("{MODULES_INTEGRITY_FILE}.tmp-");
     for entry in entries {
+        if entry.name.starts_with(&marker_temp_prefix) {
+            // Orphaned marker temp from a killed or failed
+            // `write_integrity_marker_relative`: only the rename is atomic,
+            // so anything still bearing this prefix is a leftover. Same
+            // best-effort discipline as the `.new-*` temporaries below: an
+            // open failure (someone else holds the file) skips it here.
+            temporaries.push(entry.name.clone());
+            continue;
+        }
         for module in REQUIRED_MODULES {
             if entry.name.starts_with(&format!("{module}.bak-")) {
                 if entry.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
@@ -1745,6 +1757,19 @@ fn recover_module_backups(dir: &std::fs::File) -> Result<(), String> {
         .is_some_and(|info| info_len(&info) > 0)
     });
     if complete {
+        // Deliberate trade-off: this branch discards stale backups but never
+        // touches `integrity.json`. A "complete set + lagging marker" state
+        // is indistinguishable between a promotion killed between the last
+        // module rename and the marker refresh, and module files replaced in
+        // place after a finished promotion. Rebuilding the marker here - or
+        // deleting it, which is equivalent because the load side endorses a
+        // missing marker on its first read - would endorse whatever bytes
+        // happen to be on disk with zero interaction in the second case, an
+        // approval channel that bypasses the load-time integrity check.
+        // Leaving the marker lagging keeps this path fail-closed: the next
+        // load refuses the changed files and names the two escape routes
+        // (re-download, or place modules and run an explicit re-detect), so
+        // every endorsement stays a deliberate user action.
         let mut first_error = None;
         for (_, backup, _) in &backups {
             if let Err(e) = remove_relative_entry(dir, backup) {
@@ -2629,6 +2654,116 @@ mod tests {
                 format!("old-{name}")
             );
         }
+    }
+
+    #[test]
+    fn recover_sweeps_abandoned_integrity_marker_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Complete module set: recovery takes the promotion-complete branch,
+        // so the sweep must happen even though nothing is rolled back.
+        for name in REQUIRED_MODULES {
+            std::fs::write(dir.path().join(name), format!("new-{name}")).unwrap();
+        }
+        // Leftovers shaped like interrupted `write_integrity_marker_relative`
+        // runs (same `{name}.tmp-{nonce}-{attempt}` shape, fake content).
+        let abandoned = [
+            format!("{MODULES_INTEGRITY_FILE}.tmp-111-0"),
+            format!("{MODULES_INTEGRITY_FILE}.tmp-222-1"),
+        ];
+        for name in &abandoned {
+            std::fs::write(dir.path().join(name), "partial-marker").unwrap();
+        }
+        // Only the `.tmp-` prefix is swept; the marker itself is untouched.
+        std::fs::write(dir.path().join(MODULES_INTEGRITY_FILE), "{}").unwrap();
+
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
+
+        for name in &abandoned {
+            assert!(
+                !dir.path().join(name).exists(),
+                "abandoned marker temp {name} must be swept"
+            );
+        }
+        assert!(dir.path().join(MODULES_INTEGRITY_FILE).exists());
+        for name in REQUIRED_MODULES {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                format!("new-{name}")
+            );
+        }
+    }
+
+    #[test]
+    fn recover_sweeps_marker_temp_files_during_interrupted_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        // Rollback branch: one partial file, one backup, plus a marker temp.
+        std::fs::write(dir.path().join(INTEL_MSR_FILE), "partial-new").unwrap();
+        std::fs::write(
+            dir.path().join(format!("{INTEL_MSR_FILE}.bak-test")),
+            "old-msr",
+        )
+        .unwrap();
+        let stale = format!("{MODULES_INTEGRITY_FILE}.tmp-333-0");
+        std::fs::write(dir.path().join(&stale), "partial-marker").unwrap();
+
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(INTEL_MSR_FILE)).unwrap(),
+            "old-msr"
+        );
+        assert!(
+            !dir.path().join(&stale).exists(),
+            "marker temp must be swept"
+        );
+    }
+
+    #[test]
+    fn recover_keeps_integrity_marker_temp_file_held_by_a_writer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in REQUIRED_MODULES {
+            std::fs::write(dir.path().join(name), format!("new-{name}")).unwrap();
+        }
+        // Production order: the directory is pinned before any marker temp
+        // exists, and a sweep only ever meets an outside writer afterwards.
+        // The pin handle deliberately withholds sharing, so it must be
+        // acquired first here.
+        let dir_handle = open_dir_handle(dir.path());
+        // Models a concurrent marker writer: the holder grants no sharing at
+        // all, so the sweep's open must fail and skip the file instead of
+        // deleting it out from under the writer.
+        let held = format!("{MODULES_INTEGRITY_FILE}.tmp-444-0");
+        std::fs::write(dir.path().join(&held), "partial-marker").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.path().join(&held))
+            .unwrap();
+        let swept = format!("{MODULES_INTEGRITY_FILE}.tmp-445-0");
+        std::fs::write(dir.path().join(&swept), "partial-marker").unwrap();
+
+        recover_module_backups(&dir_handle).unwrap();
+
+        assert!(
+            dir.path().join(&held).exists(),
+            "a marker temp held by another writer must survive recovery"
+        );
+        assert!(
+            !dir.path().join(&swept).exists(),
+            "an unheld marker temp must still be swept"
+        );
+
+        // Once the writer releases the file the next sweep removes it: the
+        // skip is not a permanent exclusion. The first pin handle must also
+        // go before the directory can be pinned a second time.
+        drop(holder);
+        drop(dir_handle);
+        let dir_handle = open_dir_handle(dir.path());
+        recover_module_backups(&dir_handle).unwrap();
+        assert!(!dir.path().join(&held).exists());
     }
 
     #[test]
