@@ -16,6 +16,7 @@ mod ec_serial;
 mod fan_control;
 mod file_dialog;
 mod handover;
+mod log_dedup;
 mod probe;
 mod style;
 mod sub_state;
@@ -635,10 +636,16 @@ fn main() {
         // every warning and error exactly when a logon launch needs diagnosis.
         match log_sink() {
             Some(sink) => {
+                // Duplicate-WARN folding: a permanently failing PawnIO or EC read
+                // is retried once per tick and warns once per retry, which against
+                // the 1 MiB cap pushes every other diagnostic out of app.log in
+                // hours. `log_dedup` folds those repeats into summary lines and
+                // passes every other level through untouched.
+                let writer = log_dedup::WarnDedup::new(sink.clone());
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(filter)
                     .with_ansi(false)
-                    .with_writer(sink.clone())
+                    .with_writer(writer)
                     .try_init();
             }
             None => {
