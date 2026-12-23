@@ -99,6 +99,13 @@ fn amd_power_section(snap: &ViewSnapshot) -> Element<'_, Message> {
                 ]
                 .spacing(8),
             );
+            content = content.push(
+                text("Re-detects modules from the files currently in the modules folder")
+                    .size(FONT_SMALL)
+                    .style(move |_theme| iced::widget::text::Style {
+                        color: Some(pal.gray),
+                    }),
+            );
         }
         if let Some(ref status) = snap.pawnio_status {
             content = content.push(text(status.as_str()).size(FONT_SMALL).style(move |_theme| {

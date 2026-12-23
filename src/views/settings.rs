@@ -251,7 +251,8 @@ pub(crate) fn view_settings(app: &App) -> Element<'_, Message> {
         ]
         .spacing(8),
     );
-    let update_pawnio_button = button(text("Update PawnIO").size(FONT_BODY)).style(btn_style);
+    let update_pawnio_button =
+        button(text("Update PawnIO & Modules").size(FONT_BODY)).style(btn_style);
     let update_pawnio_button = if app.pawnio_busy {
         update_pawnio_button
     } else {
@@ -269,9 +270,14 @@ pub(crate) fn view_settings(app: &App) -> Element<'_, Message> {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center),
-        // Tight sub-column so the three hint lines read as one wrapped
-        // paragraph instead of three spaced-out rows.
+        // Tight sub-column so the four hint lines read as one wrapped
+        // paragraph instead of four spaced-out rows.
         column![
+            text("Re-downloads the PawnIO DLL and the modules together; takes up to 2 minutes")
+                .size(FONT_SMALL)
+                .style(|theme| iced::widget::text::Style {
+                    color: Some(palette(theme).gray),
+                }),
             text("If update fails, check internet or download manually:")
                 .size(FONT_SMALL)
                 .style(|theme| iced::widget::text::Style {
