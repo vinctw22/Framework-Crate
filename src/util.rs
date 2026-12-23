@@ -2,11 +2,22 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 
 /// Clones inner Arc under read lock.
+///
+/// Guard discipline (repo-wide rule for every parking_lot lock): a lock
+/// guard must not leave the thread that created it and must never be held
+/// across an `.await`. Nothing in the type system stops either one, so
+/// correctness here is discipline, not compiler-enforced: both helpers
+/// below acquire, use, and drop the guard within one synchronous call,
+/// and callers must keep that contract so no hardware writer or UI
+/// thread waits on a lock parked inside a suspended future.
 pub fn read_lock<T>(lock: &Arc<RwLock<Arc<T>>>) -> Arc<T> {
     Arc::clone(&lock.read())
 }
 
 /// Executes closure under write lock on Arc<RwLock<Arc<T>>>.
+///
+/// Same guard discipline as [`read_lock`]: the guard stays on this thread
+/// and dies before this call returns.
 pub fn with_write_lock<T, R>(lock: &Arc<RwLock<Arc<T>>>, f: impl FnOnce(&mut Arc<T>) -> R) -> R {
     f(&mut lock.write())
 }
