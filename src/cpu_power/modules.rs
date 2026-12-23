@@ -31,6 +31,13 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::staging::{StagingDir, file_identity, lock_zip, open_plain_dir, open_plain_dir_read};
 
+// Several call sites in this file read NTSTATUS as a signed value: a negative
+// status means the operation failed. If the binding ever flips the type to an
+// unsigned one, every `status < 0` check becomes silently always-false and
+// failed module operations could be treated as success. This gate turns such
+// a change into a compile error instead of a silent misjudgment.
+const _: () = assert!(((-1 as NTSTATUS) as i64) < 0);
+
 const MODULES_DIR_NAME: &str = "modules";
 /// Marker file recording which upstream tag the local bins came from.
 const MODULES_VERSION_FILE: &str = ".version";
@@ -665,6 +672,24 @@ fn rename_relative_handle(
     }
     Ok(())
 }
+
+// `rename_relative_handle` fills the FILE_RENAME_INFORMATION record through
+// raw unaligned stores into zero-initialized u64 storage, bypassing type
+// checking entirely. These gates pin the layout facts that write relies on:
+// the 4-byte anonymous boolean/flags prefix, the pointer-aligned
+// RootDirectory that follows it at offset 8, the fixed header length where
+// the variable-length name begins at offset 20, and the 24-byte total record
+// size. If the binding's layout ever changes, the build fails here instead
+// of silently writing a misaligned record.
+const _: () = {
+    assert!(
+        std::mem::size_of::<windows_sys::Wdk::Storage::FileSystem::FILE_RENAME_INFORMATION_0>()
+            == 4
+    );
+    assert!(std::mem::offset_of!(FILE_RENAME_INFORMATION, RootDirectory) == 8);
+    assert!(std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) == 20);
+    assert!(std::mem::size_of::<FILE_RENAME_INFORMATION>() == 24);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
