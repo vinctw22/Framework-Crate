@@ -36,6 +36,19 @@ Out of scope: physical access attacks, social engineering, vulnerabilities
 in Windows itself or in third-party drivers, and denial of service that
 requires local administrator rights you already granted the app.
 
+## Uninstall cleanup and integrity levels
+
+The headless `--uninstall-cleanup` mode gates every hardware write on
+acquiring the app's single-instance mutex, so a running GUI cannot gain a
+second EC writer mid-restore. Acquiring needs more rights than a zero-access
+existence probe, so a cleanup run at Medium integrity against a mutex held
+by an elevated (High integrity) GUI instance can fail with
+`ERROR_ACCESS_DENIED` from `CreateMutexW`; cross-integrity visibility of the
+mutex name was verified empirically. Any denial, including that one, is
+treated as the mutex not being free: the command refuses and exits 1 instead
+of assuming no GUI is running. `--force` is the only way past this gate and
+runs the restore without it.
+
 ## What to expect
 
 - Acknowledgement within 7 days.

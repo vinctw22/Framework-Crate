@@ -336,7 +336,7 @@ selected_sensors = []
 | 指令 | 作用 |
 |------|------|
 | `framework-crate.exe --version` | 印出版本後結束，不需要提權 |
-| `framework-crate.exe --uninstall-cleanup` | 還原韌體風扇控制、EC 充電上限與持久化的 BIOS CPU power 限制。**不會**刪除排程工作，也不會刪除 `%APPDATA%\framework-crate` 設定 |
+| `framework-crate.exe --uninstall-cleanup` | 還原韌體風扇控制、EC 充電上限與持久化的 BIOS CPU power 限制。無法取得應用的單實例 mutex 時以 exit 1 拒絕執行—見下方說明。**不會**刪除排程工作，也不會刪除 `%APPDATA%\framework-crate` 設定 |
 | `framework-crate.exe --remove-tasks` | 刪除 `FrameworkCrate` 與 `FrameworkCrateHandover`。可重複執行；刪除 SYSTEM 工作需要提權 |
 
 安裝程式會依序執行 `--uninstall-cleanup` 與 `--remove-tasks`。可攜版沒有 uninstaller，刪除 exe 前請在提權的 PowerShell 執行：
@@ -345,6 +345,8 @@ selected_sensors = []
 & ".\framework-crate.exe" --uninstall-cleanup
 & ".\framework-crate.exe" --remove-tasks
 ```
+
+`--uninstall-cleanup` 在接觸硬體前會先取得應用的單實例 mutex；mutex 被持有或狀態無法確認時一律以 exit 1 拒絕，避免清理過程中出現第二個 EC 寫入者。在 session 0—排程、服務、以及於該處執行的無人值守卸載—看不到使用者 session 的 per-session mutex，因此一律 fail closed 以 exit 1 結束，必須顯式加 `--force` 才會執行。`--force` 與其他無頭旗幟一樣採完全比對：區分大小寫，`--force=now` 之類的變體不接受。
 
 </details>
 

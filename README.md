@@ -339,7 +339,7 @@ The file rotates once it grows past a size threshold, keeping `app.log.1` throug
 | Command | Effect |
 |---------|--------|
 | `framework-crate.exe --version` | Prints the package version and exits without elevation |
-| `framework-crate.exe --uninstall-cleanup` | Restores firmware fan control, the EC charge limit, and the persisted BIOS CPU-power limits. Does **not** delete the scheduled tasks or the `%APPDATA%\framework-crate` config |
+| `framework-crate.exe --uninstall-cleanup` | Restores firmware fan control, the EC charge limit, and the persisted BIOS CPU-power limits. Refuses with exit 1 unless the app's single-instance mutex can be acquired — see the note below. Does **not** delete the scheduled tasks or the `%APPDATA%\framework-crate` config |
 | `framework-crate.exe --remove-tasks` | Deletes `FrameworkCrate` and `FrameworkCrateHandover`. Idempotent; requires an elevated prompt for the SYSTEM task |
 
 The installer runs `--uninstall-cleanup` and then `--remove-tasks`. A portable copy has no uninstaller, so run both from an elevated prompt before deleting the exe:
@@ -348,6 +348,8 @@ The installer runs `--uninstall-cleanup` and then `--remove-tasks`. A portable c
 & ".\framework-crate.exe" --uninstall-cleanup
 & ".\framework-crate.exe" --remove-tasks
 ```
+
+`--uninstall-cleanup` acquires the app's single-instance mutex before touching hardware and exits 1 if the mutex is held or its state cannot be confirmed, because a running GUI must not gain a second EC writer mid-restore. In session 0 — scheduled tasks, services, and unattended uninstall contexts that run there — the user session's per-session mutex cannot be observed, so the command always fails closed with exit 1 and only an explicit `--force` proceeds. `--force` is matched exactly like the other headless flags: it is case-sensitive, and variants such as `--force=now` are not accepted.
 
 </details>
 
