@@ -283,12 +283,31 @@ impl std::io::Write for &LogSink {
 
 static LOG: std::sync::OnceLock<Option<std::sync::Arc<LogSink>>> = std::sync::OnceLock::new();
 
+/// Base directory holding `app.log`.
+///
+/// `FRAMEWORK_LOG_DIR`, when set and non-empty, overrides the base. That
+/// override is a debug/test anchor, not a user-facing setting: it exists so
+/// the test suite and manual debugging can move the log off the installed
+/// app's directory. Unset (or empty) leaves the behaviour byte-identical to
+/// before: `dirs::config_dir()` (falling back to `data_local_dir()`) joined
+/// with `framework-crate`. `log_sink` is the only consumer, so lifecycle
+/// logs, tracing and cleanup diagnostics all follow the same base by
+/// construction.
+fn log_base_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("FRAMEWORK_LOG_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    let base = dirs::config_dir().or_else(dirs::data_local_dir)?;
+    Some(base.join("framework-crate"))
+}
+
 /// Shared log sink, opened on first use. `None` when the file cannot be opened,
 /// in which case logging falls back to stderr only.
 fn log_sink() -> Option<&'static std::sync::Arc<LogSink>> {
     LOG.get_or_init(|| {
-        let base = dirs::config_dir().or_else(dirs::data_local_dir)?;
-        let path = base.join("framework-crate").join("app.log");
+        let path = log_base_dir()?.join("app.log");
         match LogSink::open(path) {
             Ok(sink) => Some(std::sync::Arc::new(sink)),
             Err(e) => {
@@ -312,6 +331,44 @@ fn fallback_log(msg: &str) {
     {
         eprintln!("Failed to write log: {e}");
     }
+}
+
+/// Serializes tests that mutate the process-global `FRAMEWORK_LOG_DIR`
+/// env var; parallel tests reading or relocating the fallback-log base
+/// would race otherwise. Same discipline as `CONFIG_DIR_TEST_LOCK`.
+#[cfg(test)]
+pub(crate) static LOG_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Points `FRAMEWORK_LOG_DIR` at a temp directory and opens the log sink
+/// against it, keeping `fallback_log` out of the real `%APPDATA%` base.
+/// Every test that triggers `fallback_log` must call this first: `LOG`
+/// pins its base once per process, so one missed call would recreate the
+/// user's `app.log`. Returns the (process-stable, pid-named) directory so
+/// tests can assert where the log landed.
+#[cfg(test)]
+pub(crate) fn redirect_fallback_log_to_temp() -> std::path::PathBuf {
+    static REDIRECTED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    REDIRECTED
+        .get_or_init(|| {
+            let dir = std::env::temp_dir()
+                .join(format!("framework-crate-log-tests-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create fallback log test dir");
+            let _serial = LOG_DIR_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `_serial` holds LOG_DIR_TEST_LOCK and the sink is
+            // pinned below before returning, so no other mutator of this
+            // key runs here. std::env locks every access on Windows, so
+            // the lock-free readers of `log_base_dir` cannot UB; they may
+            // observe this transient value, a known test-isolation gap.
+            unsafe { std::env::set_var("FRAMEWORK_LOG_DIR", &dir) };
+            // Resolve the base while the env var is set: once initialized
+            // the sink never re-reads it, so later test mutations of the
+            // key cannot move this process's logs.
+            let _ = log_sink();
+            dir
+        })
+        .clone()
 }
 
 fn chrono_like_timestamp() -> String {
@@ -664,6 +721,59 @@ mod tests {
                 .expect("read")
                 .contains("after rotation"),
             "sink must keep writing to the reopened file"
+        );
+    }
+
+    #[test]
+    fn log_base_dir_prefers_framework_log_dir() {
+        let _env_guard = LOG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let default_base = dirs::config_dir()
+            .or_else(dirs::data_local_dir)
+            .map(|base| base.join("framework-crate"))
+            .expect("test host has a default config base");
+        let prev = std::env::var_os("FRAMEWORK_LOG_DIR");
+        // SAFETY: `_env_guard` holds LOG_DIR_TEST_LOCK across the whole
+        // body, so no other test mutating this key runs here. std::env
+        // locks every access on Windows, so the lock-free readers of
+        // `log_base_dir` cannot UB; they may observe these transient
+        // values, a known test-isolation gap.
+        unsafe {
+            std::env::set_var("FRAMEWORK_LOG_DIR", dir.path());
+        }
+        assert_eq!(log_base_dir().as_deref(), Some(dir.path()));
+        // An empty value means "unset": the anchor must never relocate the
+        // log to a relative path.
+        unsafe {
+            std::env::set_var("FRAMEWORK_LOG_DIR", "");
+        }
+        assert_eq!(log_base_dir(), Some(default_base.clone()));
+        // Unset means default base. remove_var rather than restoring `prev`
+        // first: `prev` may itself be a redirect the shared fallback-log
+        // test helper pinned earlier in this process, and only removal
+        // exercises this branch.
+        unsafe {
+            std::env::remove_var("FRAMEWORK_LOG_DIR");
+        }
+        assert_eq!(log_base_dir(), Some(default_base));
+        unsafe {
+            if let Some(v) = prev {
+                std::env::set_var("FRAMEWORK_LOG_DIR", v);
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_log_writes_into_redirected_temp_dir() {
+        let dir = redirect_fallback_log_to_temp();
+        fallback_log("fallback-log redirection probe");
+        let path = dir.join("app.log");
+        assert!(
+            std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0),
+            "fallback_log must write app.log under the redirected base: {}",
+            path.display()
         );
     }
 

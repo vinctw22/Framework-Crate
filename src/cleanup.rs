@@ -241,6 +241,10 @@ mod tests {
 
     #[test]
     fn run_refuses_while_gui_holds_mutex_without_touching_ec() {
+        // The refusal path logs via fallback_log: pin the sink to a temp
+        // dir before its first use so the real %APPDATA% base stays
+        // untouched (see `redirect_fallback_log_to_temp`).
+        crate::redirect_fallback_log_to_temp();
         let _serial = crate::system_info::SINGLE_INSTANCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -262,6 +266,7 @@ mod tests {
 
     #[test]
     fn run_refuses_in_session_zero_without_touching_ec() {
+        crate::redirect_fallback_log_to_temp();
         // The injected gate stands in for the session-0 self-refusal; it
         // never touches the mutex, so no serialisation lock is needed.
         let ec_backend_called = Arc::new(AtomicBool::new(false));
@@ -283,6 +288,7 @@ mod tests {
 
     #[test]
     fn force_bypasses_gate_and_runs_restore_once() {
+        crate::redirect_fallback_log_to_temp();
         // Its mutex hold is observable to the sibling probe/refusal tests,
         // so it takes the same serialisation lock even though --force makes
         // the gate outcome itself independent of the mutex state.
@@ -305,6 +311,7 @@ mod tests {
 
     #[test]
     fn force_never_acquires_the_guard() {
+        crate::redirect_fallback_log_to_temp();
         // --force is the approved full bypass: the injected gate would
         // panic if the force path touched it at all.
         let rc = run_with_guard(
@@ -317,6 +324,7 @@ mod tests {
 
     #[test]
     fn guard_is_held_while_restore_runs_and_released_after() {
+        crate::redirect_fallback_log_to_temp();
         // Guard lifecycle: across the whole restore phase (the EC writes)
         // the acquired guard must keep the GUI's probe and its own acquire
         // losing; once run_with returns, the next acquire must win.
