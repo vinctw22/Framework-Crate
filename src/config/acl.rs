@@ -1561,6 +1561,51 @@ mod tests {
     }
 
     #[test]
+    fn installer_app_mutex_matches_single_instance_constant() {
+        // Static regression lock: Setup's `AppMutex` must name the very
+        // mutex object the app creates, or Setup's "close the app first"
+        // prompt silently stops detecting a running instance (fan state
+        // matters, Setup must not force-terminate the app). The name is
+        // duplicated out of necessity — Inno Setup cannot read Rust
+        // constants — so it is locked here against the single source of
+        // truth, `system_info::SINGLE_INSTANCE_MUTEX`.
+        let iss = read_repo_file("framework-crate.iss");
+        let iss_mutex = iss
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("AppMutex="))
+            .expect("framework-crate.iss must set an AppMutex value");
+        let app_mutex = crate::system_info::SINGLE_INSTANCE_MUTEX;
+
+        // The `Local\` (per-session) prefix is part of the contract, not
+        // incidental: the elevated uninstaller step and the GUI meet inside
+        // the user's interactive logon session, where a `Local\` object is
+        // visible to both. A `Global\` object would cross sessions and, per
+        // the SINGLE_INSTANCE_MUTEX docs, fail closed without
+        // SeCreateGlobalPrivilege — a different guard with different
+        // failure modes.
+        const LOCAL: &str = "Local\\";
+        assert!(
+            iss_mutex.starts_with(LOCAL),
+            "framework-crate.iss AppMutex must keep the Local\\ per-session prefix \
+             (installer value: {iss_mutex}, app value: {app_mutex})"
+        );
+        assert!(
+            app_mutex.starts_with(LOCAL),
+            "SINGLE_INSTANCE_MUTEX must keep the Local\\ per-session prefix \
+             (installer value: {iss_mutex}, app value: {app_mutex})"
+        );
+
+        // Same mutex object once the session prefix is taken off both sides.
+        let iss_name = iss_mutex.strip_prefix(LOCAL).unwrap_or(iss_mutex);
+        let app_name = app_mutex.strip_prefix(LOCAL).unwrap_or(app_mutex);
+        assert_eq!(
+            iss_name, app_name,
+            "framework-crate.iss AppMutex drifted from SINGLE_INSTANCE_MUTEX \
+             (installer value: {iss_mutex}, app value: {app_mutex})"
+        );
+    }
+
+    #[test]
     fn release_and_winget_jobs_render_one_manifest_source() {
         let ci = read_repo_file(".github/workflows/ci.yml");
         assert!(
