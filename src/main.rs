@@ -549,7 +549,16 @@ fn relaunch_elevated(args: &[String]) -> bool {
     };
     let exe = crate::system_info::to_wide_path(&exe);
     let verb = crate::system_info::to_wide("runas");
-    let params = crate::system_info::to_wide(&args[1..].join(" "));
+    // Quote each argument so paths with spaces survive ShellExecuteW's
+    // command-line tokenization. The args here are only this app's own
+    // headless/flag strings, so plain wrapping is sufficient.
+    let params = crate::system_info::to_wide(
+        &args[1..]
+            .iter()
+            .map(|a| format!("\"{a}\""))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     // SAFETY: all strings are NUL-terminated and outlive the call.
     let result = unsafe {
         ShellExecuteW(
@@ -562,6 +571,25 @@ fn relaunch_elevated(args: &[String]) -> bool {
         )
     };
     result as isize > 32
+}
+
+/// Defense-in-depth elevation gate for the headless write modes
+/// (`--uninstall-cleanup`, `--handover`, `--remove-tasks`), checked before
+/// each mode is dispatched. Every legitimate launcher already runs elevated
+/// (the elevated uninstaller, the SYSTEM handover task, the elevated startup
+/// task), so this only rejects plainly wrong manual invocations before they
+/// reach any mode logic. The driver/ACL gates inside each mode remain the
+/// first line of defense; nothing here replaces them.
+fn require_elevated_headless(mode: &str) {
+    if !crate::system_info::is_elevated() {
+        let msg = format!(
+            "{mode}: refused - writing hardware or scheduled tasks requires an elevated \
+             (administrator) context; nothing was changed"
+        );
+        eprintln!("framework-crate: {msg}");
+        fallback_log(&msg);
+        std::process::exit(1);
+    }
 }
 
 fn main() {
@@ -577,6 +605,7 @@ fn main() {
     // refuses to touch the EC while a GUI instance holds the mutex unless
     // --force is given (see cleanup::run).
     if args.iter().any(|a| a == "--uninstall-cleanup") {
+        require_elevated_headless("--uninstall-cleanup");
         fallback_log("uninstall-cleanup: invoked");
         std::process::exit(cleanup::run(&args[1..]));
     }
@@ -584,13 +613,16 @@ fn main() {
     // task as SYSTEM. Runs before the single-instance mutex (the app may be
     // running in another session) and before any UI/tracing setup.
     if args.iter().any(|a| a == "--handover") {
+        require_elevated_headless("--handover");
         fallback_log("handover: invoked");
         std::process::exit(handover::run(&args[1..]));
     }
     // Headless task cleanup for the installer and portable users. Runs before
-    // elevation and the single-instance guard; deleting a SYSTEM task still
-    // requires an elevated caller, which reports a clear error otherwise.
+    // elevation and the single-instance guard; the elevation gate below
+    // rejects non-elevated callers up front (deleting a SYSTEM task requires
+    // elevation anyway), so no task is ever half-removed by a denied run.
     if args.iter().any(|a| a == "--remove-tasks") {
+        require_elevated_headless("--remove-tasks");
         fallback_log("remove-tasks: invoked");
         match crate::system_info::remove_tasks() {
             Ok(()) => {

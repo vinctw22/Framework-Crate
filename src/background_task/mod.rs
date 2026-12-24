@@ -176,25 +176,59 @@ pub fn spawn(state: AppState) {
         hook_state.lifecycle.shutdown.store(true, Ordering::Release);
         let ec_opt = { read_lock(&hook_state.system.ec_client) };
         let Some(ec) = ec_opt.as_ref().as_ref() else {
-            tracing::warn!("session-end hook: no EC client, fan stays as-is");
+            let msg = "session-end handover skipped: no EC client, fan stays as-is";
+            tracing::warn!("{msg}");
+            // Same double-write rationale as below: at session end the
+            // tracing pipeline may already be tearing down, and the fallback
+            // log is the only durable record that the handover never ran.
+            crate::fallback_log(msg);
             return;
         };
         let limit = read_lock(&hook_state.lifecycle.config)
             .battery
             .charge_limit_max_pct;
         let ec = Arc::clone(ec);
-        let _ = crate::ec_serial::exec_blocking(
+        // This call permanently closes the process's EC non-force write fence
+        // (WRITES_CLOSED) when the job is enqueued, before it even dispatches;
+        // no further EC logic may be appended after this point in the process.
+        // Both EC errors are collected and returned so the worker-side outcome
+        // is real: the previous `let _ =` shape reported every handover as a
+        // success.
+        let outcome = crate::ec_serial::exec_blocking(
             "session-end-handover",
             std::time::Duration::from_secs(2),
             ec,
             move |ec| {
-                let _ = ec.autofanctrl();
+                let mut errors: Vec<String> = Vec::new();
+                if let Err(e) = ec.autofanctrl() {
+                    errors.push(format!("autofanctrl: {e}"));
+                }
                 if let Some(limit) = limit {
                     let pct = if limit.enabled { limit.value } else { 100 };
-                    let _ = ec.charge_limit_set(0, pct);
+                    if let Err(e) = ec.charge_limit_set(0, pct) {
+                        errors.push(format!("charge_limit_set: {e}"));
+                    }
+                }
+                if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errors.join("; "))
                 }
             },
         );
+        let failure = match outcome {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("EC calls failed: {e}")),
+            Err(e) => Some(format!("dispatch failed: {e}")),
+        };
+        if let Some(failure) = failure {
+            let msg = format!("session-end handover failed: {failure}; fan may stay as-is");
+            tracing::warn!("{msg}");
+            // Double-write to the fallback log: session end is exactly the
+            // lifecycle moment where the tracing pipeline may already be
+            // tearing down, and this line is the only durable record.
+            crate::fallback_log(&msg);
+        }
     });
     tokio::spawn(async move {
         let mut consecutive_failures: u32 = 0;
