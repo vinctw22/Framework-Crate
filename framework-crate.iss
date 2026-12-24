@@ -141,6 +141,9 @@ const
 var
   AppDirTrustedChecked: Boolean;
   AppDirTrustedResult: Boolean;
+  // Latched when an AppDirIsTrusted refusal skipped the hardware-restore and
+  // task-removal steps; drives the user-facing notification after uninstall.
+  HardwareRestoreSkipped: Boolean;
 
 function AppDirIsTrusted: Boolean;
 var
@@ -176,12 +179,57 @@ begin
   if not Exec(Cmd, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     Log('AppDirIsTrusted: cannot run the ACL check');
+    Log('*** Hardware restore will be SKIPPED: the ACL check could not run. ' +
+        'The fans may stay in app-managed mode until a manual restore is run.');
+    HardwareRestoreSkipped := True;
     Exit;
   end;
   if ResultCode <> 0 then
+  begin
     Log('AppDirIsTrusted: rejected by the ACL check (code ' + IntToStr(ResultCode) + ')');
+    Log('*** Hardware restore will be SKIPPED: the app directory failed the ACL check. ' +
+        'The fans may stay in app-managed mode until a manual restore is run.');
+    HardwareRestoreSkipped := True;
+  end;
   Result := (ResultCode = 0);
   AppDirTrustedResult := Result;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  // Final-step notification for the AppDirIsTrusted refusals above: when the
+  // elevated uninstaller refused to execute the app's own hardware restore,
+  // say so to the user once the uninstall has finished instead of only
+  // hiding it in the setup log. Kept out of the Check function itself (Inno
+  // can evaluate Check functions more than once and modals there would
+  // interrupt the flow); the flag is latched in AppDirIsTrusted. Uses
+  // SuppressibleMsgBox, not MsgBox: the official docs list MsgBox among the
+  // boxes /SUPPRESSMSGBOXES cannot suppress, so a modal MsgBox would block a
+  // silent ACL-refused uninstall. With /SUPPRESSMSGBOXES (combined with
+  // /SILENT or /VERYSILENT, as winget-style automation uses) the box is
+  // skipped silently and Default returned, which makes the *** Log lines
+  // written alongside the only trace in non-interactive runs.
+  if (CurUninstallStep = usPostUninstall) and HardwareRestoreSkipped then
+  begin
+    Log('*** Hardware may remain in app-managed mode: hardware restore was ' +
+        'skipped during this uninstall (the ACL security check could not run ' +
+        'or failed).');
+    SuppressibleMsgBox('Framework Crate did not restore the hardware defaults '
+      + 'during this uninstall because the ACL security check could not run '
+      + 'or failed.'
+      + #13#10 + #13#10
+      + 'Your hardware may still be in app-managed mode (fans kept at the '
+      + 'last configured duty). To return it to firmware control:'
+      + #13#10
+      + '- reinstall Framework Crate, open it, then quit it normally: a '
+      + 'normal quit runs the in-app handover, or'
+      + #13#10
+      + '- if the app files survived the uninstall, run this from an '
+      + 'elevated command prompt: "' +
+      ExpandConstant('{app}\{#MyAppExeName}') + '" --uninstall-cleanup'
+      + #13#10 + #13#10
+      + 'See the uninstall log for details.', mbInformation, MB_OK, idOK);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
