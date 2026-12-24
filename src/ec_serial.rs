@@ -1,10 +1,11 @@
 //! Single-writer EC dispatcher with a bounded queue.
 //!
-//! All EC driver traffic flows through one worker task so hardware calls can
-//! never overlap or reorder. Previously every poll spawned its own blocking
-//! thread and a timed-out orphan kept running: it could land after a newer
-//! write (notably a stale duty after the quit/final firmware handover), and
-//! orphans piled up the shared blocking pool until every EC call timed out.
+//! All in-process EC write and command traffic flows through one worker task
+//! so hardware calls can never overlap or reorder. Previously every poll
+//! spawned its own blocking thread and a timed-out orphan kept running: it
+//! could land after a newer write (notably a stale duty after the quit/final
+//! firmware handover), and orphans piled up the shared blocking pool until
+//! every EC call timed out.
 //!
 //! Design notes, read before "optimizing" this:
 //!
@@ -28,6 +29,19 @@
 //!   work (or vice versa). The worker still waits for the stuck call to
 //!   finish: abandoning it would let a stale hardware write overtake a newer
 //!   one. A 10s warning makes the condition visible in the log.
+//!
+//! Cross-process exceptions (deliberate; invisible to this dispatcher):
+//! - `--handover` (sign-out task): separate SYSTEM process; after its 30 s
+//!   delay it double-checks the app is gone (process enumeration + WTSActive
+//!   sessions) before writing. `WRITES_CLOSED` is one-way and per-process
+//!   (set once, lives only for this process), so it can never fence that one.
+//!   Both detections fail open when they cannot answer, so the write still
+//!   runs (see `handover_blocked`).
+//! - `--uninstall-cleanup`: separate elevated process; acquires the GUI's
+//!   single-instance mutex before any EC contact and fails closed while a
+//!   GUI may be live (`--force` is the approved override).
+//! - Bootstrap `check_mem_magic` (`EcClient::new`): pure read; in-process
+//!   client creation is gated by EC_INIT_SEM and the init-done flag.
 
 use std::any::Any;
 use std::fmt;
@@ -280,9 +294,12 @@ where
     dispatch(&tx, op, timeout, client, f).await
 }
 
-/// Closes the write fence and runs one final job after all already-queued EC
-/// operations. Used by the normal quit path so no late duty can overtake the
-/// firmware handover.
+/// Closes the write fence and runs one final handover job. The fence takes
+/// effect immediately: the job is guaranteed to land after any in-flight op,
+/// but non-force jobs still sitting in the queue are rejected when the worker
+/// pops them — after this call, queued operations must not be assumed to run.
+/// Used by the normal quit path so no late duty can overtake the firmware
+/// handover.
 pub async fn exec_force<F, T>(
     op: &'static str,
     timeout: Duration,
@@ -630,5 +647,128 @@ mod tests {
                 "autofanctrl".to_string()
             ]
         );
+    }
+
+    /// Failure-mode regression (audit follow-up): a panic inside a dispatched
+    /// closure must surface to the caller as `Failed` and must not kill the
+    /// worker: later ops still dispatch normally.
+    #[tokio::test]
+    async fn panicking_closure_returns_failed_and_worker_survives() {
+        let mock = Arc::new(MockEc::new());
+        let client: Arc<dyn EcHw> = mock.clone();
+        let (tx, worker) = local_worker();
+        let c = client.clone();
+        let r: Result<(), DispatchError> = dispatch(&tx, "boom", Duration::from_secs(5), c, |_| {
+            panic!("injected dispatch-closure panic")
+        })
+        .await;
+        assert!(
+            matches!(&r, Err(DispatchError::Failed(m)) if m.contains("panicked")),
+            "closure panic must surface as Failed, got {r:?}"
+        );
+        // The worker survived: a later request runs as usual.
+        let c = client.clone();
+        dispatch(&tx, "after", Duration::from_secs(5), c, move |ec| {
+            ec.set_fan_duty(10, None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["set_fan_duty(10,None)".to_string()]
+        );
+        assert!(
+            !worker.is_finished(),
+            "worker task must survive a panicking job"
+        );
+    }
+
+    /// Failure-mode regression (audit follow-up): the blocking submit path
+    /// behind `exec_blocking` (its `recv_timeout`) must report `TimedOut`
+    /// against a hung driver without wedging the worker. `exec_blocking`
+    /// itself cannot be called in tests: it permanently closes the
+    /// process-global `WRITES_CLOSED` fence for every other global-dispatcher
+    /// test in the binary, so this drives the identical timeout logic through
+    /// the local worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_dispatch_times_out_while_driver_hangs() {
+        let mock = Arc::new(MockEc::with_hang(true));
+        let client: Arc<dyn EcHw> = mock.clone();
+        let (tx, _h) = local_worker();
+        let c = client.clone();
+        let first = dispatch_blocking(&tx, "hang", Duration::from_millis(100), c, move |ec| {
+            ec.set_fan_duty(80, None)
+        });
+        assert!(
+            matches!(first, Err(DispatchError::TimedOut { .. })),
+            "hung blocking handover must report TimedOut, got {first:?}"
+        );
+        // The abandoned op still completes on the single writer and the next
+        // job runs: the caller timeout must not wedge the worker.
+        mock.set_hang(false);
+        let c = client.clone();
+        let second = dispatch_blocking(&tx, "after", Duration::from_secs(5), c, move |ec| {
+            ec.autofanctrl()
+        });
+        second.unwrap().unwrap();
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec![
+                "set_fan_duty(80,None)".to_string(),
+                "autofanctrl".to_string()
+            ]
+        );
+    }
+
+    /// Failure-mode regression (audit follow-up): `sender()` must rebuild the
+    /// global worker when the slot holds a dead sender. The worker's
+    /// JoinHandle is dropped in `sender()`, so a real death cannot be
+    /// triggered in-process; instead the slot is swapped, under
+    /// `global_dispatch_test_lock` (held by every global-dispatcher test),
+    /// with a channel whose receiver is dropped — the exact `is_closed()`
+    /// condition the rebuild branch keys on.
+    #[tokio::test]
+    async fn dead_global_slot_is_rebuilt_by_sender() {
+        let _serial = global_dispatch_test_lock().lock().await;
+        let prior = {
+            let mut slot = lock_slot();
+            let prior = slot.take();
+            let (dead_tx, dead_rx) = mpsc::channel::<Job>(QUEUE_CAP);
+            drop(dead_rx);
+            *slot = Some(dead_tx);
+            prior
+        };
+
+        let tx = sender();
+        assert!(!tx.is_closed(), "sender() must replace a dead slot");
+        let mock = Arc::new(MockEc::new());
+        let client: Arc<dyn EcHw> = mock.clone();
+        let rebuilt_worker_live = {
+            let c = client.clone();
+            let r: Result<Result<(), String>, DispatchError> =
+                dispatch(&tx, "reborn", Duration::from_secs(5), c, move |ec| {
+                    ec.set_fan_duty(5, None)
+                })
+                .await;
+            r.map(|inner| inner.is_ok())
+        };
+        assert_eq!(
+            rebuilt_worker_live,
+            Ok(true),
+            "rebuilt worker must dispatch"
+        );
+
+        // Restore the prior slot; dropping the swapped-out sender together
+        // with our clone closes the temporary channel, and the temporary
+        // worker exits with it.
+        drop(tx);
+        let rebuilt = {
+            let mut slot = lock_slot();
+            let rebuilt = slot.take();
+            *slot = prior;
+            rebuilt
+        };
+        drop(rebuilt);
     }
 }
