@@ -162,9 +162,30 @@ begin
   Root := ExpandConstant('{autopf}');
   Exe := AppDir + '\{#MyAppExeName}';
   if not PathIsUnderAutopf(AppDir) then
+  begin
+    // The ACL trust model is anchored at Program Files; a custom install
+    // directory is outside it, so the check cannot even apply (its parent
+    // walk never reaches the {autopf} root). Refuse both gated
+    // [UninstallRun] entries and latch the flag so usPostUninstall notifies
+    // the user. The unconditional schtasks fallbacks above still remove the
+    // scheduled tasks.
+    Log('AppDirIsTrusted: the app directory is not under the protected ' +
+        'Program Files location; the ACL check does not apply there (the ' +
+        'schtasks fallbacks still remove the scheduled tasks)');
+    Log('*** Hardware restore and app task cleanup will be SKIPPED: the app ' +
+        'directory is not under the protected Program Files location. The ' +
+        'fans may stay in app-managed mode until a manual restore is run.');
+    HardwareRestoreSkipped := True;
     Exit;
+  end;
   if not FileExists(Exe) then
+  begin
+    // Deliberate non-latch: the exe is already gone, so both the in-app
+    // restore and the notification's manual "--uninstall-cleanup" command
+    // would point at a missing binary. Not a forgotten flag.
+    Log('AppDirIsTrusted: the app executable is missing; no restore to run');
     Exit;
+  end;
 
   // Program Files ACLs are normally owned by Administrators/TrustedInstaller
   // with modify access only for those principals. Reject a redirected path or
@@ -211,12 +232,16 @@ begin
   // written alongside the only trace in non-interactive runs.
   if (CurUninstallStep = usPostUninstall) and HardwareRestoreSkipped then
   begin
+    // The reason phrase covers all three latched refusals: the check could
+    // not run (Exec failure), was skipped (custom install directory outside
+    // Program Files), or failed (rejected). Keep the two renderings below in
+    // step when adding causes.
     Log('*** Hardware may remain in app-managed mode: hardware restore was ' +
-        'skipped during this uninstall (the ACL security check could not run ' +
-        'or failed).');
+        'skipped during this uninstall (the ACL security check could not run, ' +
+        'was skipped, or failed).');
     SuppressibleMsgBox('Framework Crate did not restore the hardware defaults '
-      + 'during this uninstall because the ACL security check could not run '
-      + 'or failed.'
+      + 'during this uninstall because the ACL security check could not run, '
+      + 'was skipped, or failed.'
       + #13#10 + #13#10
       + 'Your hardware may still be in app-managed mode (fans kept at the '
       + 'last configured duty). To return it to firmware control:'
