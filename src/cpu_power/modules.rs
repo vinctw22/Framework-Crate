@@ -578,7 +578,7 @@ fn open_relative_for_rename(dir: &std::fs::File, name: &str) -> std::io::Result<
 }
 
 fn mark_delete(file: &std::fs::File) -> std::io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
     // SAFETY: IO_STATUS_BLOCK is a plain C struct for which all-zero is valid.
     let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: `file` owns a live handle; `disposition` and `iosb` are live
@@ -757,9 +757,9 @@ fn list_relative_entries(dir: &std::fs::File) -> std::io::Result<Vec<RelativeDir
                 buf.as_mut_ptr() as *mut std::ffi::c_void,
                 capacity as u32,
                 FileIdBothDirectoryInformation,
-                false,
+                0,
                 std::ptr::null(),
-                restart,
+                restart as u8,
             )
         };
         restart = false;
