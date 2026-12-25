@@ -537,6 +537,47 @@ fn print_version() {
     }
 }
 
+/// Serialize one `arg` as exactly one command-line token using the MSVCRT
+/// rules the child C runtime and `CommandLineToArgvW` use to re-tokenize.
+///
+/// Naive `"…"` wrapping is not that rule: a backslash run is literal only
+/// when it is not adjacent to a quote, so an argument ending with a
+/// backslash (`C:\x\`) would close with `\"`, swallowing the closing quote
+/// and merging the token with the next one; embedded quotes passed through
+/// raw. Rules implemented here: every backslash run adjacent to a quote
+/// (embedded or closing) is doubled, every embedded quote is backslash-
+/// escaped, and the whole token is wrapped in quotes so even an empty
+/// argument round-trips as `""` instead of vanishing.
+fn quote_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => {
+                backslashes += 1;
+                out.push('\\');
+            }
+            '"' => {
+                // The pending run is now adjacent to a quote: double it,
+                // then escape the literal quote itself.
+                out.push_str(&"\\".repeat(backslashes));
+                out.push_str("\\\"");
+                backslashes = 0;
+            }
+            _ => {
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    // A trailing run is now adjacent to the closing quote: double it so it
+    // cannot turn that quote into a literal and leave the token unterminated.
+    out.push_str(&"\\".repeat(backslashes));
+    out.push('"');
+    out
+}
+
 /// Relaunch the GUI elevated. Returns true when the elevated process started;
 /// false when UAC was cancelled or the launch failed.
 fn relaunch_elevated(args: &[String]) -> bool {
@@ -549,13 +590,14 @@ fn relaunch_elevated(args: &[String]) -> bool {
     };
     let exe = crate::system_info::to_wide_path(&exe);
     let verb = crate::system_info::to_wide("runas");
-    // Quote each argument so paths with spaces survive ShellExecuteW's
-    // command-line tokenization. The args here are only this app's own
-    // headless/flag strings, so plain wrapping is sufficient.
+    // Serialize each argument as exactly one token (MSVCRT quoting) so the
+    // elevated child re-parses the command line to the original arguments
+    // verbatim: paths with spaces, trailing backslashes, embedded quotes and
+    // empty strings all survive ShellExecuteW's tokenization unchanged.
     let params = crate::system_info::to_wide(
         &args[1..]
             .iter()
-            .map(|a| format!("\"{a}\""))
+            .map(|a| quote_arg(a))
             .collect::<Vec<_>>()
             .join(" "),
     );
@@ -1359,5 +1401,102 @@ mod tests {
         assert_eq!(app.quit_duty_value, 100);
         let _ = app.update(Message::QuitDutyChanged(50));
         assert_eq!(app.quit_duty_value, 50);
+    }
+
+    #[test]
+    fn quote_arg_wraps_ordinary_tokens() {
+        assert_eq!(quote_arg("--handover"), "\"--handover\"");
+        assert_eq!(
+            quote_arg(r"C:\Program Files\Framework Crate\framework-crate.exe"),
+            "\"C:\\Program Files\\Framework Crate\\framework-crate.exe\""
+        );
+    }
+
+    #[test]
+    fn quote_arg_escapes_quotes_and_backslash_runs() {
+        // Embedded quote gets a backslash escape.
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        // A trailing backslash run is doubled so it cannot eat the closing quote.
+        assert_eq!(quote_arg(r"C:\x\"), "\"C:\\x\\\\\"");
+        // A middle run adjacent to the quote is doubled, other runs stay literal.
+        assert_eq!(quote_arg("a\\\\\"b"), "\"a\\\\\\\\\\\"b\"");
+        // Backslash-only argument: every backslash ends up adjacent to the
+        // closing quote and must be doubled.
+        assert_eq!(quote_arg(r"\\"), "\"\\\\\\\\\"");
+        // An empty argument must serialize to "", not disappear from the
+        // command line as an empty token.
+        assert_eq!(quote_arg(""), "\"\"");
+    }
+
+    /// Re-tokenize `command_line` with the real Windows parser.
+    ///
+    /// FFI note: `CommandLineToArgvW` only parses a string into argv — it
+    /// touches no hardware, no files and no processes. It is the parser the
+    /// child process's argument vector is built with, which makes it the
+    /// authoritative oracle for `quote_arg`.
+    fn msvcrt_argv(command_line: &str) -> Vec<String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+        let wide = crate::system_info::to_wide(command_line);
+        let mut argc: i32 = 0;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the
+        // returned argv array is freed via LocalFree below.
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+        assert!(!argv.is_null(), "CommandLineToArgvW failed");
+        // SAFETY: the API returned `argc` initialized NUL-terminated strings.
+        let argv_slice = unsafe { std::slice::from_raw_parts(argv, argc.max(0) as usize) };
+        let parsed = argv_slice
+            .iter()
+            .map(|&p| {
+                // SAFETY: each element points to a NUL-terminated UTF-16
+                // string; walking stops at its NUL.
+                let len = unsafe {
+                    let mut cur = p;
+                    let mut n = 0usize;
+                    while *cur != 0 {
+                        cur = cur.add(1);
+                        n += 1;
+                    }
+                    n
+                };
+                // SAFETY: the `len` units before `p.add(len)` were just
+                // walked and are all valid UTF-16 code units by construction.
+                let units = unsafe { std::slice::from_raw_parts(p, len) };
+                String::from_utf16(units).expect("argv is valid UTF-16")
+            })
+            .collect::<Vec<_>>();
+        // SAFETY: array allocated by CommandLineToArgvW; LocalFree returns null on success.
+        assert!(unsafe { LocalFree(argv as *mut core::ffi::c_void) }.is_null());
+        parsed
+    }
+
+    #[test]
+    fn quote_arg_round_trips_through_windows_parser() {
+        let args: Vec<String> = [
+            "--handover",
+            r"C:\Program Files\Framework Crate\framework-crate.exe",
+            r"C:\x\",
+            "a\"b",
+            r"trailing\\slashes\\",
+            r"\\",
+            r#"mixed \\ \" run"#,
+            " ",
+            "",
+            "--charge-limit",
+            "80",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Lead with a program-name token: CommandLineToArgvW hands argv[0]
+        // back as a token too, so keep it separate from the real arguments.
+        let mut tokens = vec!["prog.exe".to_string()];
+        tokens.extend(args.iter().map(|a| quote_arg(a)));
+        let line = tokens.join(" ");
+        let parsed = msvcrt_argv(&line);
+        assert_eq!(parsed.len(), args.len() + 1, "token count must not change");
+        assert_eq!(parsed[0], "prog.exe");
+        assert_eq!(&parsed[1..], args.as_slice());
     }
 }
