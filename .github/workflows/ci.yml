@@ -122,7 +122,13 @@ jobs:
         run: |
           $m = [regex]::Match((Get-Content -LiteralPath rust-toolchain.toml -Raw), '(?m)^(?!\s*#)\s*channel\s*=\s*"([^"]+)"')
           if (-not $m.Success) { throw 'cannot read channel from rust-toolchain.toml' }
-          "channel=$($m.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $channel = $m.Groups[1].Value
+          # Fail closed on the channel format: only a pinned X.Y.Z version is
+          # accepted, so a toolchain bump stays a deliberate edit to
+          # rust-toolchain.toml. A future non-numeric channel (nightly, beta,
+          # a branch name) must update this gate and its reason together.
+          if ($channel -notmatch '^\d+\.\d+\.\d+$') { throw "unexpected toolchain channel format (expected X.Y.Z): '$channel'" }
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
