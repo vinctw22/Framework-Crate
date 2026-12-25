@@ -214,9 +214,16 @@ impl Trace {
 /// Whether another instance of this exe is running in any session.
 ///
 /// The handover runs in session 0, so a per-session mutex cannot see the app in
-/// a fast-user-switched or RDP-disconnected session. Enumerating by image name
+/// a fast-user-switched or RDP-disconnected session. Enumerating processes
 /// catches those cases and also avoids two processes driving the EC at once.
-/// The current handover process is excluded by PID.
+/// Matching the image name alone would let any process that renamed its image
+/// to `framework-crate.exe` defer the release forever, so a candidate counts
+/// only when its full image path matches this exe as well (see
+/// [`is_same_instance`]). A process whose image path cannot be queried
+/// (access denied, exited mid-enumeration) does not count: only a confirmed
+/// path match proves an instance, keeping the fail direction "unverified =>
+/// no instance => proceed with the EC release". The current handover process
+/// is excluded by PID.
 fn app_process_running() -> Result<bool, String> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
@@ -226,15 +233,20 @@ fn app_process_running() -> Result<bool, String> {
         TH32CS_SNAPPROCESS,
     };
 
-    let exe_name = std::env::current_exe()
-        .map_err(|e| format!("cannot resolve exe name: {e}"))?
+    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve exe path: {e}"))?;
+    let exe_name = exe
         .file_name()
         .ok_or_else(|| "exe path has no file name".to_string())?
         .to_string_lossy()
         .into_owned();
+    let exe_path = exe.to_string_lossy().into_owned();
     // SAFETY: system-wide snapshot; the handle is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
+        // Existing fail direction, unchanged: an `Err` here lands in
+        // `handover_blocked`, which falls back to the session check and
+        // ultimately still runs the release when nothing can be confirmed.
+        // A failed enumeration must never suppress the EC release.
         return Err(format!(
             "cannot enumerate processes: {}",
             std::io::Error::last_os_error()
@@ -268,9 +280,19 @@ fn app_process_running() -> Result<bool, String> {
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            // Cheap name pre-filter; only same-named processes get their
+            // image path queried.
             if name.eq_ignore_ascii_case(&exe_name) {
-                result = Ok(true);
-                break;
+                // A path that cannot be queried or differs leaves the
+                // candidate uncounted: a renamed or spoofed image must never
+                // defer the fan release, so this precision can only make the
+                // release run, never block it.
+                if process_image_path(entry.th32ProcessID)
+                    .is_some_and(|path| is_same_instance(&exe_name, &exe_path, &name, &path))
+                {
+                    result = Ok(true);
+                    break;
+                }
             }
         }
         // SAFETY: same live snapshot and entry buffer.
@@ -281,12 +303,58 @@ fn app_process_running() -> Result<bool, String> {
     result
 }
 
+/// Pure decision core of [`app_process_running`]: an enumerated process counts
+/// as another instance of this exe only when both the image name and the full
+/// image path match. Paths compare case-insensitively because NTFS lookups
+/// are case-insensitive; no other normalization is applied — an unverifiable
+/// candidate simply is not a match, so this can only permit the EC release,
+/// never defer it.
+fn is_same_instance(exe_name: &str, exe_path: &str, other_name: &str, other_path: &str) -> bool {
+    exe_name.eq_ignore_ascii_case(other_name) && exe_path.eq_ignore_ascii_case(other_path)
+}
+
+/// Full image path of `pid` via `QueryFullProcessImageNameW`, or `None` when
+/// the process cannot be opened or queried (access denied, protected process,
+/// exited mid-enumeration).
+///
+/// `PROCESS_QUERY_LIMITED_INFORMATION` is the least-privileged query right and
+/// suffices for the image path without debug privileges. The buffer is sized
+/// to the maximum path the Windows namespace can hold, so a legal path never
+/// needs a retry loop.
+fn process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    // SAFETY: the handle is checked before use and closed on every path;
+    // `buf` is mutable, lives across the call, and its length is passed as
+    // the in/out character capacity.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32 * 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        // On success `len` is the number of UTF-16 units written, without the
+        // NUL terminator.
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
 /// Whether the handover should yield to the running app.
 ///
-/// Primary check: any other instance of this exe, in any session. If process
-/// enumeration fails, fall back to the old WTSActive check; both checks are
-/// fail-open when they cannot answer, because leaving the fan pinned is worse
-/// than a possible transient clobber.
+/// Primary check: another instance of this exact exe, in any session (image
+/// name and full image path both matched). If process enumeration fails, fall
+/// back to the old WTSActive check; both checks are fail-open when they cannot
+/// answer, because leaving the fan pinned is worse than a possible transient
+/// clobber.
 ///
 /// 【VERIFY-ONLY / 設計凍結 — 未经實體驗證不得改動本偵測】
 /// A planned migration wanted to replace the process enumeration with a
@@ -579,5 +647,53 @@ mod tests {
         // The test exe has a unique name and is excluded by PID; no other
         // process with this image name should be running.
         assert!(!app_process_running().expect("process snapshot"));
+    }
+
+    #[test]
+    fn same_instance_requires_name_and_full_path() {
+        // Same directory, differing case: NTFS is case-insensitive, match.
+        assert!(is_same_instance(
+            "framework-crate.exe",
+            r"C:\Program Files\Framework Crate\framework-crate.exe",
+            "Framework-Crate.EXE",
+            r"c:\program files\framework crate\framework-crate.exe",
+        ));
+        // Same name, different directory (the spoof this closes): no match.
+        assert!(!is_same_instance(
+            "framework-crate.exe",
+            r"C:\Program Files\Framework Crate\framework-crate.exe",
+            "framework-crate.exe",
+            r"C:\Users\attacker\AppData\Local\Temp\framework-crate.exe",
+        ));
+        // Same directory, different name: no match.
+        assert!(!is_same_instance(
+            "framework-crate.exe",
+            r"C:\Program Files\Framework Crate\framework-crate.exe",
+            "not-me.exe",
+            r"C:\Program Files\Framework Crate\not-me.exe",
+        ));
+    }
+
+    #[test]
+    fn process_image_path_resolves_own_process() {
+        // Read-only FFI against this test process itself (no hardware, no
+        // writes): confirms the OpenProcess + QueryFullProcessImageNameW
+        // plumbing that app_process_running relies on.
+        let queried = process_image_path(std::process::id()).expect("own image path");
+        let current = std::env::current_exe().expect("current exe");
+        let queried_name = Path::new(&queried)
+            .file_name()
+            .expect("queried path has a file name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            queried_name.eq_ignore_ascii_case(
+                &current
+                    .file_name()
+                    .expect("current exe has a name")
+                    .to_string_lossy()
+            )
+        );
+        assert!(Path::new(&queried).is_absolute(), "image path is absolute");
     }
 }
