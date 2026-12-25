@@ -1,7 +1,11 @@
 [changelog]
 header = ""
+# Merge commits are dropped here, on merge topology (the template-context
+# `merge_commit` flag), before grouping: the git-cliff pinned by the
+# release workflow (2.14.2) exposes merge topology to the template, not
+# to commit_parsers, so a group holding only merges renders no section.
 body = """
-{% for group, commits in commits | group_by(attribute="group") %}
+{% for group, commits in commits | filter(attribute="merge_commit", value=false) | group_by(attribute="group") %}
 ### {{ group | upper_first }}
 {% for commit in commits %}
 - {% if commit.breaking %}**BREAKING** {% endif %}{{ commit.message | split(pat="\n") | first | trim | upper_first }}
