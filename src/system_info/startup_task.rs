@@ -1382,29 +1382,45 @@ pub(super) fn cleanup_stale_task_xml() {
 /// Rejects characters that would break the task XML or allow injection. The
 /// path is embedded as XML text and wrapped in quotes for the action Command,
 /// so quotes, cmd metacharacters and control characters are all refused here.
+///
+/// This is the syntax gate only. The hard location gate is
+/// [`validate_program_files_exe`] (`system_info/location.rs`): the canonical
+/// Program-Files path with a verified ACL chain, enforced by
+/// `require_startup_location_for` before the real task document is built.
 pub(super) fn validate_task_command_path(exe: &str) -> Result<(), String> {
     validate_path_basics(exe, "exe path")?;
-    // HighestAvailable runs elevated at logon: an exe in a user-writable
-    // dir (Downloads/Desktop/Temp) can be replaced to gain elevation. Keep
-    // this at debug level so a portable install does not emit a warning; the
-    // security trade-off is documented in the README.
+    // Warn-level by design. Security premise: this task's principal is the
+    // same user who registered it (`InteractiveToken` with that user's
+    // `<UserId>` in `build_task_xml`), so an exe in a user-writable dir
+    // crosses no privilege boundary — whoever can write there already acts
+    // as that user. Any future change to a higher-privilege principal
+    // (SYSTEM or another user) MUST upgrade this check from `warn!` into a
+    // hard rejection; the SYSTEM handover task is exactly the case where a
+    // replaceable exe becomes privilege escalation.
+    if path_is_in_user_writable_dir(exe) {
+        tracing::warn!(
+            "startup exe is in a user-writable dir ({}); move to Program Files for HighestAvailable safety",
+            exe
+        );
+    }
+    Ok(())
+}
+
+/// Pure predicate: whether `exe` sits in a directory the interactive user can
+/// typically write to (Downloads, Desktop, temp dirs). Drives the warning in
+/// [`validate_task_command_path`]; kept side-effect free so the warn decision
+/// is unit-testable without a tracing subscriber.
+fn path_is_in_user_writable_dir(exe: &str) -> bool {
     let lower = exe.to_lowercase();
-    for risky in [
+    [
         "downloads",
         "desktop",
         "\\temp\\",
         "\\tmp\\",
         "appdata\\local\\temp",
-    ] {
-        if lower.contains(risky) {
-            tracing::debug!(
-                "startup exe is in a user-writable dir ({}); move to Program Files for HighestAvailable safety",
-                exe
-            );
-            break;
-        }
-    }
-    Ok(())
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 fn validate_path_basics(s: &str, label: &str) -> Result<(), String> {
@@ -1820,6 +1836,37 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn user_writable_dir_predicate_flags_risky_locations() {
+        assert!(path_is_in_user_writable_dir(
+            r"C:\Users\u\Downloads\framework-crate.exe"
+        ));
+        assert!(path_is_in_user_writable_dir(
+            r"C:\Users\u\desktop\framework-crate.exe"
+        ));
+        assert!(path_is_in_user_writable_dir(r"C:\build\tmp\fc.exe"));
+        assert!(path_is_in_user_writable_dir(
+            r"C:\Users\u\AppData\Local\Temp\fc.exe"
+        ));
+        assert!(!path_is_in_user_writable_dir(
+            r"C:\Program Files\Framework Crate\framework-crate.exe"
+        ));
+    }
+
+    #[test]
+    fn risky_dir_warns_but_still_validates() {
+        // The warn path is decided by the pure predicate (no subscriber
+        // needed). Behavior is deliberately unchanged for such paths: the
+        // task runs as the same user, so rejecting here would break
+        // existing setups; only the log level was raised to warn.
+        let risky = r"C:\Users\u\Downloads\framework-crate.exe";
+        assert!(path_is_in_user_writable_dir(risky), "warn path must fire");
+        validate_task_command_path(risky).expect("warn-only: must not reject");
+        let safe = r"C:\Program Files\Framework Crate\framework-crate.exe";
+        assert!(!path_is_in_user_writable_dir(safe));
+        validate_task_command_path(safe).expect("plain path must validate");
     }
 
     #[test]
