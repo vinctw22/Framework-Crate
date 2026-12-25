@@ -14,6 +14,19 @@ on:
 permissions:
   contents: read
 
+# Same group formula as the other workflows, but never cancel: the weekly
+# deep soak is the expensive run we cannot cheaply reproduce, so a new run
+# in the same group queues behind the in-progress one (GitHub only ever
+# runs one, replacing an older queued run) instead of killing it.
+# event_name is part of the group on purpose: scheduled runs also carry
+# github.ref refs/heads/master, and without the event component a Monday
+# master push's workflows would share cancel groups with the running
+# scheduled runs; here it additionally keeps workflow_dispatch runs
+# separate from the weekly scheduled run on the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   soak:
     runs-on: windows-latest

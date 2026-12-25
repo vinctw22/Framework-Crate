@@ -21,6 +21,16 @@ on:
   schedule:
     - cron: '0 3 * * 1'
 
+# Cancel superseded runs of the same branch or PR; tag pushes never match
+# the cancel expression's exemption because this workflow does not run on
+# tags at all. event_name is part of the group on purpose: the weekly
+# schedule also runs on github.ref refs/heads/master, and without the event
+# component Monday's first master push would land in the same group as the
+# running scheduled analyze and cancel it mid-flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   analyze:
     permissions:

@@ -22,12 +22,31 @@ on:
       - 'docs/**'
       - 'assets/**'
 
+# A newer run supersedes the older one for the same workflow + event + ref:
+# rapid pushes to a branch or PR cancel the still-running older attempt,
+# while tag runs never auto-cancel (the expression is false for refs/tags/*)
+# because a half-finished release run must survive. event_name is part of
+# the group on purpose: scheduled runs of the sibling workflows also carry
+# github.ref refs/heads/master, and without the event component a Monday
+# master push would land in the same group as the running weekly
+# CodeQL/soak runs and cancel them.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+# Job-level timeouts, set to roughly 2.4x (and mostly far more) the worst
+# measured durations so a hung job is reported instead of holding a runner:
+# v0.9.13 tag run took build-and-test 3.4 min, msrv 1.4 min, release 4.8
+# min, winget 0.2 min; cold-cache PR builds dominate at ~19 min for
+# build-and-test. Every per-job timeout-minutes below follows this single
+# rationale.
 jobs:
   build-and-test:
     permissions:
       contents: read
       actions: write # upload-artifact
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -267,6 +286,7 @@ jobs:
     permissions:
       contents: read
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -293,6 +313,7 @@ jobs:
       contents: write
       actions: read # download-artifact
     runs-on: windows-latest
+    timeout-minutes: 45
     outputs:
       version: ${{ steps.meta.outputs.version }}
       setup_url: ${{ steps.meta.outputs.setup_url }}
@@ -606,6 +627,7 @@ jobs:
     permissions:
       contents: read
     runs-on: windows-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
