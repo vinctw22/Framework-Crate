@@ -246,7 +246,10 @@ fn app_process_running() -> Result<bool, String> {
         // Existing fail direction, unchanged: an `Err` here lands in
         // `handover_blocked`, which falls back to the session check and
         // ultimately still runs the release when nothing can be confirmed.
-        // A failed enumeration must never suppress the EC release.
+        // The failed enumeration itself is not proof that an instance
+        // exists, so it never blocks on its own; under a failed
+        // enumeration the release is held back only when the fallback
+        // finds an active user session.
         return Err(format!(
             "cannot enumerate processes: {}",
             std::io::Error::last_os_error()

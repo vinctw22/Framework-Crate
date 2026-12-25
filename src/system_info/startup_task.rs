@@ -1389,14 +1389,21 @@ pub(super) fn cleanup_stale_task_xml() {
 /// `require_startup_location_for` before the real task document is built.
 pub(super) fn validate_task_command_path(exe: &str) -> Result<(), String> {
     validate_path_basics(exe, "exe path")?;
-    // Warn-level by design. Security premise: this task's principal is the
-    // same user who registered it (`InteractiveToken` with that user's
-    // `<UserId>` in `build_task_xml`), so an exe in a user-writable dir
-    // crosses no privilege boundary — whoever can write there already acts
-    // as that user. Any future change to a higher-privilege principal
+    // Warn-level by design. In the real registration flows a user-writable
+    // exe still cannot reach the task XML even though this only warns: the
+    // hard location gate runs first — `require_startup_location_for` in
+    // `set_startup_launch`, `validate_system_exe_location` in
+    // `create_handover_task` — and nothing registers from outside Program
+    // Files. Residual premise for staying warn-only: this task's principal
+    // is the same user who registered it (`InteractiveToken` with that
+    // user's `<UserId>` in `build_task_xml`), so an exe in a user-writable
+    // dir crosses no privilege boundary — whoever can write there already
+    // acts as that user. Any future change to a higher-privilege principal
     // (SYSTEM or another user) MUST upgrade this check from `warn!` into a
     // hard rejection; the SYSTEM handover task is exactly the case where a
-    // replaceable exe becomes privilege escalation.
+    // replaceable exe becomes privilege escalation. The warn logs the full
+    // install path on purpose — reviewed and accepted as in-scope log
+    // content — because the message must name the copy to move.
     if path_is_in_user_writable_dir(exe) {
         tracing::warn!(
             "startup exe is in a user-writable dir ({}); move to Program Files for HighestAvailable safety",
