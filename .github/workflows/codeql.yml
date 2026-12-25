@@ -39,17 +39,32 @@ jobs:
       actions: read
       contents: read
     runs-on: windows-latest
+    # ~2.4x the worst measured CodeQL wall time on this repo (21.5-25 min):
+    # a hung analyze should surface as a failed run, not a multi-hour
+    # runner lease.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Resolve toolchain from rust-toolchain.toml
+        id: toolchain
+        # Single source of truth: install the channel rust-toolchain.toml
+        # declares. Omitting the pin entirely is not an option -- with the
+        # input omitted the pinned dtolnay action installs its own default
+        # (`stable`), so autobuild would silently use the runner's current
+        # stable.
+        shell: pwsh
+        run: |
+          $m = [regex]::Match((Get-Content -LiteralPath rust-toolchain.toml -Raw), '(?m)^(?!\s*#)\s*channel\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'cannot read channel from rust-toolchain.toml' }
+          "channel=$($m.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
         with:
-          # Keep in sync with rust-toolchain.toml so CodeQL autobuild does not
-          # silently use the runner's current stable.
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

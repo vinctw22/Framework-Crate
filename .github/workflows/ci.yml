@@ -55,13 +55,79 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Verify toolchain pins
+        # Pure-file gate (no cargo, no toolchain needed, so it runs before
+        # anything is installed). The msrv job deliberately overrides the
+        # repo toolchain with the MSRV, and that override lives in three
+        # places: the msrv job's toolchain pin, its run line's
+        # `cargo +<ver>`, and Cargo.toml's rust-version. All three must
+        # agree; any mismatch throws naming the two sources and their
+        # values. The main toolchain needs no such gate: rust-toolchain.toml
+        # is its single source and the install steps read it dynamically.
+        # Regexes anchor on the structural keys (toolchain: / rust-version /
+        # cargo +) and comment lines are skipped, so version numbers that
+        # comments merely mention never match. Failing here turns
+        # build-and-test red, and the release job's needs edge keeps a
+        # drifted MSRV from reaching release and winget.
+        shell: pwsh
+        run: |
+          function Get-Pin {
+            param([string]$Path, [string]$Pattern, [string]$Label)
+            if (-not (Test-Path -LiteralPath $Path)) { throw "toolchain-pins: missing file $Path" }
+            $m = [regex]::Match((Get-Content -LiteralPath $Path -Raw), $Pattern)
+            if (-not $m.Success) { throw "toolchain-pins: no $Label found in $Path" }
+            return $m.Groups[1].Value
+          }
+          function Assert-SamePin {
+            param([string]$A, [string]$VA, [string]$B, [string]$VB)
+            if ($VA -ne $VB) {
+              throw "toolchain-pins: $A is '$VA' but $B is '$VB' -- keep every pinned source in sync or move them together"
+            }
+          }
+          # Walk the jobs section so the toolchain pin is attributed to the
+          # msrv job only; the cargo override is captured from the run line
+          # only. Both guards keep the gate immune to its own script text.
+          $msrvPin = $null
+          $msrvRun = $null
+          $job = $null
+          $inJobs = $false
+          foreach ($line in (Get-Content -LiteralPath '.github\workflows\ci.yml')) {
+            if ($line -match '^\s*#') { continue }
+            if (-not $inJobs) {
+              if ($line -match '^jobs:\s*$') { $inJobs = $true }
+              continue
+            }
+            if ($line -match '^  ([A-Za-z0-9_-]+):\s*$') { $job = $Matches[1]; continue }
+            if ($job -ne 'msrv') { continue }
+            if (-not $msrvPin -and $line -match '^\s*toolchain:\s*([^#\s]+)') { $msrvPin = $Matches[1] }
+            if (-not $msrvRun -and $line -match 'cargo\s+\+([0-9][^#\s]*)') { $msrvRun = $Matches[1] }
+          }
+          if (-not $msrvPin) { throw 'toolchain-pins: no toolchain pin found in the ci.yml msrv job' }
+          if (-not $msrvRun) { throw 'toolchain-pins: no cargo +<ver> run line found in the ci.yml msrv job' }
+          $rustVersion = Get-Pin 'Cargo.toml' '(?m)^(?!\s*#)rust-version\s*=\s*"([^"]+)"' 'rust-version'
+          Assert-SamePin 'ci.yml msrv toolchain' $msrvPin 'ci.yml msrv run cargo +<ver>' $msrvRun
+          Assert-SamePin 'ci.yml msrv toolchain' $msrvPin 'Cargo.toml rust-version' $rustVersion
+          Write-Output "MSRV pins consistent: msrv toolchain, run line, and Cargo.toml agree at $msrvPin"
+
+      - name: Resolve toolchain from rust-toolchain.toml
+        id: toolchain
+        # Single source of truth: the main toolchain is whatever channel
+        # rust-toolchain.toml declares. Reading it here is required, not
+        # cosmetic: with the input omitted the pinned dtolnay action installs
+        # its own default (`stable`), i.e. the runner's current stable, and
+        # would drift silently. Bump deliberately, not implicitly -- stable
+        # 1.100 added clippy::needless_bool and turned CI red without a code
+        # change.
+        shell: pwsh
+        run: |
+          $m = [regex]::Match((Get-Content -LiteralPath rust-toolchain.toml -Raw), '(?m)^(?!\s*#)\s*channel\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'cannot read channel from rust-toolchain.toml' }
+          "channel=$($m.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
         with:
-          # Keep in sync with rust-toolchain.toml. Pinned: stable 1.100 added
-          # clippy::needless_bool and turned CI red without a code change.
-          # Bump deliberately, not implicitly.
-          toolchain: 1.100.1
+          toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -295,15 +361,21 @@ jobs:
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
         with:
           # Overrides rust-toolchain.toml on purpose: this job verifies the
-          # MSRV from Cargo.toml, while normal builds use the pinned channel.
+          # MSRV from Cargo.toml, while normal builds use the channel read
+          # from rust-toolchain.toml. Consistency with Cargo.toml's
+          # rust-version (and the run line below) is guarded by the
+          # Verify toolchain pins step in build-and-test.
           toolchain: 1.99.1
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check MSRV
-        # `+1.99.1` overrides rust-toolchain.toml; without it cargo would use
-        # the pinned build channel and this job would not test the MSRV.
+        # The +<MSRV> override makes cargo use the toolchain installed
+        # above; without it cargo would follow rust-toolchain.toml and this
+        # job would not test the MSRV. The value must match the toolchain
+        # pin above and Cargo.toml's rust-version, which the
+        # Verify toolchain pins step in build-and-test enforces.
         run: cargo +1.99.1 check --locked --all-targets
 
   release:
