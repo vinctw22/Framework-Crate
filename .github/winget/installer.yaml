@@ -25,10 +25,10 @@ Installers:
     InstallerSwitches:
       Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
       SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+    # DisplayVersion intentionally omitted: it duplicates PackageVersion and was removed at winget-pkgs reviewer request.
     AppsAndFeaturesEntries:
       - DisplayName: Framework Crate
         Publisher: Framework Crate
-        DisplayVersion: __VERSION__
         ProductCode: "{C7165D6D-ADB1-4252-8A0C-67732FBAB266}_is1"
 ManifestType: installer
 ManifestVersion: 1.28.0
