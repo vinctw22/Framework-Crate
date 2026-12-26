@@ -457,6 +457,8 @@ This project is developed with AI coding agents (pair-programming / review / ref
 
 MSRV: Rust **1.101.0** (verified by the CI `msrv` job with `cargo +1.101.0 check --locked --all-targets`). Normal development and release builds use the pinned **1.101.0** toolchain from `rust-toolchain.toml`.
 
+Building from this repository requires Rust `1.101.0`+. The release profile uses `trim-paths`, which older toolchains reject with `feature 'trim-paths' is required`; rustup picks the pinned toolchain from `rust-toolchain.toml` automatically, but non-rustup builds must install `1.101.0` first.
+
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

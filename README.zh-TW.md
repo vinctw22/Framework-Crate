@@ -452,6 +452,8 @@ cargo run --release
 
 MSRV：Rust **1.101.0**（由 CI 的 `msrv` job 以 `cargo +1.101.0 check --locked --all-targets` 驗證）。一般開發與 release build 使用 `rust-toolchain.toml` 釘住的 **1.101.0**。
 
+由本 repo 建置需要 Rust `1.101.0` 以上。release profile 使用 `trim-paths`，較舊的工具鏈會以 `feature 'trim-paths' is required` 拒絕建置；rustup 會自動選用 `rust-toolchain.toml` 釘住的工具鏈，非 rustup 的建置則必須先自行安裝 `1.101.0`。
+
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

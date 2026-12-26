@@ -3,3 +3,14 @@
 # Rust links the CRT dynamically by default on x86_64-pc-windows-msvc.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Strip absolute build-time paths (local profile dir, cargo registry layout)
+# from the release binary so the public exe leaks no machine-specific paths.
+# "object" and not "all": "all" additionally rewrites dependency paths in
+# the linked binary, which degrades local diagnostic output (panic/log
+# backtraces lose readable crate paths). "object" scrubs the bad prefixes
+# while keeping relative paths intact for on-device debugging.
+# Stable only on cargo 1.101+ (locally proven; 1.99.1/1.100.1 hard-error on
+# this key), which is why the MSRV bump moved in lockstep with this key.
+[profile.release]
+trim-paths = "object"
