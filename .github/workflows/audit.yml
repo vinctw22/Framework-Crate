@@ -1,0 +1,115 @@
+name: Weekly audit
+
+# The RustSecurity advisory database grows even when this repository does
+# not: the per-push audit step in ci.yml only re-runs when a push or PR
+# touches the tree, so an advisory published against an unchanged Cargo.lock
+# stays invisible until the next dependency bump. This workflow closes that
+# time gap by re-running the same pinned audit against the default branch on
+# a weekly clock, so a new advisory surfaces on its own schedule instead of
+# waiting for the next dependency bump to print it.
+#
+# Gate parity with the per-push step is deliberate: the same
+# `cargo audit --deny warnings` fails on vulnerability-class advisories and
+# on informational ones (unmaintained/unsound/notice) alike, so this job
+# adds timing coverage, not a stricter policy than CI -- a new advisory of
+# any class turns both gates red until it is waived in
+# .cargo/audit.toml or fixed by a dependency bump. Deliberate
+# non-duplication: the .cargo/audit.toml waiver/version-binding gate
+# (fact-line parsing, cargo tree resolution) stays in ci.yml's push-time
+# audit step and is not re-implemented here -- waiver re-review is a
+# push-time duty. This job only asks "did the advisory database or the
+# lockfile move since the last green run?".
+on:
+  schedule:
+    # Weekly, Tuesday 03:00 UTC: the day after the other scheduled
+    # workflows' slot, at the same off-peak early-UTC hour, so this
+    # workflow's scheduled runs never share a day or the Windows runner
+    # queue with each other or with the Monday master pushes. Like the
+    # siblings: weekends are for fans, not CI. Scheduled runs only fire
+    # for the default branch.
+    - cron: '0 3 * * 2'
+  workflow_dispatch:
+    # Manual catch-up when GitHub Actions delayed or skipped a scheduled
+    # run (schedules are best-effort under load); dispatch audits whatever
+    # ref is picked in the dispatch form.
+
+permissions:
+  contents: read
+
+# Same group formula as the other workflows; event_name keeps a manual
+# dispatch separate from the weekly scheduled run on the same ref. Unlike
+# the weekly soak this run is cheap and its signal is reproducible minutes
+# later, so a newer run may cancel the older one instead of queueing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    # windows-latest rather than a faster ubuntu runner: the per-push audit
+    # step and every scheduled workflow here produce their signals on
+    # windows-latest, so a weekly failure is never "only red on a runner
+    # the push gate does not use" and both gates compare like for like.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        # No ref input on purpose: checkout follows the triggering ref, so
+        # the scheduled run audits the default branch and a manual dispatch
+        # audits the branch picked in the dispatch form. An audit is a
+        # lockfile read, so the default shallow checkout is enough -- no
+        # history or tags needed.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Resolve toolchain from rust-toolchain.toml
+        id: toolchain
+        # Single source of truth: install the channel rust-toolchain.toml
+        # declares; omitting the pin would let the pinned dtolnay action
+        # fall back to its own default (`stable`) and track stable
+        # implicitly. The compiler here only builds cargo-audit -- the
+        # audit itself reads the lockfile -- but pinning it keeps the
+        # install reproducible, matching how the per-push audit step builds
+        # it in ci.yml.
+        shell: pwsh
+        run: |
+          $m = [regex]::Match((Get-Content -LiteralPath rust-toolchain.toml -Raw), '(?m)^(?!\s*#)\s*channel\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'cannot read channel from rust-toolchain.toml' }
+          $channel = $m.Groups[1].Value
+          # Fail closed on the channel format: only a pinned X.Y.Z version is
+          # accepted, so a toolchain bump stays a deliberate edit to
+          # rust-toolchain.toml. A future non-numeric channel (nightly, beta,
+          # a branch name) must update this gate and its reason together.
+          # ASCII digit classes only: .NET's \d is Unicode-aware and would
+          # let fullwidth or Arabic-Indic digits through the version gate.
+          # The rejection echo sanitizes the file-controlled value to
+          # printable ASCII; the gate itself always tests the raw value.
+          if ($channel -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            $safeChannel = ('' + $channel) -replace '[^\x20-\x7E]', '?'
+            throw "unexpected toolchain channel format (expected X.Y.Z): '$safeChannel'"
+          }
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install cargo-audit
+        # Version-pinned in lockstep with the per-push audit step in ci.yml
+        # (same cargo install invocation, same --locked): unpinned installs
+        # drift with upstream and can break the pipeline (or worse) without
+        # a local change. Bump both together, by hand.
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit dependencies
+        # Same invocation and flags as the per-push step in ci.yml, run
+        # from the repo root: any advisory on a lockfile dependency fails
+        # the run -- --deny warnings promotes the informational classes
+        # (unmaintained/unsound/notice) to failures too, and the waivers
+        # in .cargo/audit.toml are what keeps the reviewed ones green.
+        # The weekly job inherits the push gate's failure semantics
+        # unchanged and only changes *when* they are evaluated.
+        run: cargo audit --deny warnings
