@@ -64,7 +64,14 @@ jobs:
           # accepted, so a toolchain bump stays a deliberate edit to
           # rust-toolchain.toml. A future non-numeric channel (nightly, beta,
           # a branch name) must update this gate and its reason together.
-          if ($channel -notmatch '^\d+\.\d+\.\d+$') { throw "unexpected toolchain channel format (expected X.Y.Z): '$channel'" }
+          # ASCII digit classes only: .NET's \d is Unicode-aware and would
+          # let fullwidth or Arabic-Indic digits through the version gate.
+          # The rejection echo sanitizes the file-controlled value to
+          # printable ASCII; the gate itself always tests the raw value.
+          if ($channel -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            $safeChannel = ('' + $channel) -replace '[^\x20-\x7E]', '?'
+            throw "unexpected toolchain channel format (expected X.Y.Z): '$safeChannel'"
+          }
           "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust toolchain
