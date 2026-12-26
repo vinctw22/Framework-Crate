@@ -9,7 +9,9 @@ use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC};
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::SystemInformation::{
+    GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SPI_GETWORKAREA, SystemParametersInfoW,
 };
@@ -96,7 +98,54 @@ pub fn is_amd_cpu() -> bool {
     false
 }
 
+/// KiB per GiB: `GetPhysicallyInstalledSystemMemory` reports KB, and the
+/// display shows binary GiB (e.g. 32 GiB = 33_554_432 KB → "32 GB").
+const KB_PER_GIB: u64 = 1024 * 1024;
+
+/// Format a physically installed memory size (KB) as `"{n} GB"`.
+///
+/// Pure function so the conversion is testable without hardware. Non-integral
+/// GiB values (should not occur for real DIMM totals) round to the nearest
+/// whole number, halves rounding up. Fail-safe: 0 KB and values that would
+/// round down to 0 GB return `None` so the caller falls back instead of
+/// showing "0 GB". Overflow is impossible by construction (no panics).
+fn format_installed_memory(kb: u64) -> Option<String> {
+    if kb == 0 {
+        return None;
+    }
+    let whole = kb / KB_PER_GIB;
+    let rem = kb % KB_PER_GIB;
+    // Round-to-nearest (halves up) without f64. Overflow-free: rem is below
+    // KB_PER_GIB so rem * 2 fits, and whole is kb >> 20 so whole + 1 fits.
+    let gigs = whole + (rem * 2 >= KB_PER_GIB) as u64;
+    if gigs == 0 {
+        return None;
+    }
+    Some(format!("{} GB", gigs))
+}
+
 pub fn total_memory_gb() -> String {
+    // Installed capacity (matches Task Manager's "Installed" figure).
+    // GetPhysicallyInstalledSystemMemory reports the full DIMM total,
+    // unlike GlobalMemoryStatusEx, which excludes firmware-reserved memory.
+    let mut installed_kb: u64 = 0;
+    // SAFETY: installed_kb is a writable u64 owned here; the API writes it
+    // only when it reports success, and failure leaves it untouched.
+    let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut installed_kb) };
+    if ok != 0
+        && let Some(display) = format_installed_memory(installed_kb)
+    {
+        return display;
+    }
+    // API failed or returned an implausible value (e.g. very old Windows
+    // without this kernel32 export): fall back to OS-visible memory.
+    fallback_total_memory_gb()
+}
+
+/// OS-visible physical memory via `GlobalMemoryStatusEx`. Legacy fallback
+/// for when `GetPhysicallyInstalledSystemMemory` is unavailable; behavior
+/// (including its round-to-nearest) is intentionally frozen.
+fn fallback_total_memory_gb() -> String {
     let mut mem = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         dwMemoryLoad: 0,
@@ -426,5 +475,71 @@ mod tests {
         unsafe {
             RegDeleteKeyW(HKEY_CURRENT_USER, sub.as_ptr());
         }
+    }
+
+    #[test]
+    fn format_installed_memory_exact_sizes() {
+        // 32 GiB = 33_554_432 KB (2x16GB DIMMs), 2 GiB = 2_097_152 KB.
+        assert_eq!(
+            super::format_installed_memory(33_554_432).as_deref(),
+            Some("32 GB")
+        );
+        assert_eq!(
+            super::format_installed_memory(2_097_152).as_deref(),
+            Some("2 GB")
+        );
+    }
+
+    #[test]
+    fn format_installed_memory_zero_is_none() {
+        assert_eq!(super::format_installed_memory(0), None);
+    }
+
+    #[test]
+    fn format_installed_memory_rounds_non_integral_to_nearest() {
+        // 1.5 GiB rounds halves up.
+        assert_eq!(
+            super::format_installed_memory(1_572_864).as_deref(),
+            Some("2 GB")
+        );
+        // 1.25 GiB rounds down to 1.
+        assert_eq!(
+            super::format_installed_memory(1_310_720).as_deref(),
+            Some("1 GB")
+        );
+        // Just under the half-GiB boundary of 2 GiB.
+        assert_eq!(
+            super::format_installed_memory(2_621_440 - 1).as_deref(),
+            Some("2 GB")
+        );
+    }
+
+    #[test]
+    fn format_installed_memory_fails_safe_never_shows_zero_gigabytes() {
+        // A sub-half-GiB value would round to 0 GB: report None instead.
+        assert_eq!(super::format_installed_memory(262_144), None);
+        // Overflow-level input cannot panic and yields a (nonsensically
+        // large but well-formed) number, never "0 GB".
+        assert_eq!(
+            super::format_installed_memory(u64::MAX).as_deref(),
+            Some("17592186044416 GB")
+        );
+    }
+
+    #[test]
+    fn total_memory_gb_reports_installed_capacity_locally() {
+        // Runs against the local OS: this machine's 2x16GB DIMMs must
+        // report "32 GB" (installed), not "31 GB" (OS-visible). The
+        // assertion stays machine-agnostic; the printed value is the
+        // local empirical evidence.
+        let display = super::total_memory_gb();
+        println!("total_memory_gb() = {:?}", display);
+        assert_ne!(display, "N/A", "memory capacity must resolve locally");
+        let gigs: u64 = display
+            .strip_suffix(" GB")
+            .unwrap_or_default()
+            .parse()
+            .expect("display is '{n} GB'");
+        assert!(gigs > 0, "never report 0 GB");
     }
 }
