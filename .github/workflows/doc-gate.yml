@@ -1,0 +1,172 @@
+name: Doc gate
+
+# The README toolchain/MSRV sentences are hand-copied from the pin files and
+# have drifted twice (toolchain bumps left the READMEs behind until a human
+# caught it). This workflow re-derives both numbers from their ground truths
+# and turns any drift red.
+#
+# Separate workflow instead of another ci.yml job: ci.yml's push/PR triggers
+# ignore **/*.md, so a README-only change -- the exact drift vector this gate
+# exists for -- would never run a job declared inside ci.yml. Only images/,
+# docs/, and assets/ stay ignored here; every input this gate reads (both
+# READMEs, rust-toolchain.toml, Cargo.toml, ci.yml) triggers it.
+#
+# Tag pushes are deliberately not wired: the release pipeline and its
+# MSRV/pin consistency edges live in ci.yml, and README wording cannot ship
+# a binary.
+
+on:
+  push:
+    branches: [ master ]
+    paths-ignore:
+      - 'images/**'
+      - 'docs/**'
+      - 'assets/**'
+  pull_request:
+    paths-ignore:
+      - 'images/**'
+      - 'docs/**'
+      - 'assets/**'
+
+# Same shape as ci.yml minus the tag clause (this workflow never runs for
+# tags, so cancel-in-progress is unconditional): a newer push to the same
+# branch or PR supersedes the still-running older attempt.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  doc-gate:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 10 # pure file reads; checkout dominates, minutes of margin over it
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check documented versions against their pins
+        # Two groups, two ground truths, two different numbers. The groups
+        # are NEVER compared with each other (1.101.0 vs 1.99.1 today is the
+        # expected state, not drift):
+        #   toolchain: rust-toolchain.toml channel == both READMEs' "pinned
+        #              **X.Y.Z** toolchain from rust-toolchain.toml" claim
+        #   msrv:      Cargo.toml rust-version == ci.yml msrv job toolchain
+        #              pin and cargo +<ver> run line == both READMEs'
+        #              "MSRV: Rust **X.Y.Z**" claim
+        # Each README regex anchors on that file's actual sentence wording,
+        # so a number can only be read from its own group's slot: overwriting
+        # the MSRV claim with the toolchain number (or vice versa) fails that
+        # group instead of silently passing. All anchors are ASCII-only (the
+        # CJK prose between anchors is matched as a bounded non-digit gap).
+        # Captured values are echoed only through the printable-ASCII
+        # sanitizer, same convention as the channel gate's rejection echo in
+        # ci.yml (commit 5a1488f); Unicode-aware \d captures on purpose so a
+        # fullwidth-digit claim fails closed with '?' placeholders instead of
+        # a confusing no-match.
+        shell: pwsh
+        run: |
+          param([string]$Root = '.')
+
+          function Get-Safe {
+            param([string]$Value)
+            ('' + $Value) -replace '[^\x20-\x7E]', '?'
+          }
+
+          function Assert-StrictVersion {
+            param([string]$Label, [string]$Value)
+            # [0-9] here is deliberate: every capture regex uses Unicode-aware
+            # \d on purpose, so non-ASCII digits still get captured and land
+            # here instead of vanishing as "no match". The strict ASCII test
+            # runs before any value is compared or echoed.
+            if ($Value -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "doc-gate: $Label is not an ASCII X.Y.Z version: '$(Get-Safe $Value)'"
+            }
+          }
+
+          function Get-Claim {
+            param([string]$Path, [string]$Pattern, [string]$Label)
+            if (-not (Test-Path -LiteralPath $Path)) {
+              throw "doc-gate: missing file $Path"
+            }
+            $ms = @([regex]::Matches((Get-Content -LiteralPath $Path -Raw -Encoding UTF8), $Pattern))
+            if ($ms.Count -eq 0) {
+              throw "doc-gate: no $Label found in $Path -- the claim was reworded, renamed, or deleted, so the anchor stopped matching. Fix the sentence or update this anchor in .github/workflows/doc-gate.yml in the same PR. Anchor: $Pattern"
+            }
+            $vals = @($ms | ForEach-Object { $_.Groups[1].Value })
+            foreach ($v in $vals) { Assert-StrictVersion "$Path -- $Label" $v }
+            $uniq = @($vals | Sort-Object -Unique)
+            if ($uniq.Count -gt 1) {
+              $safe = ($uniq | ForEach-Object { "'" + (Get-Safe $_) + "'" }) -join ' vs '
+              throw "doc-gate: $Path carries conflicting $Label values ($safe) -- make every mention in the file agree"
+            }
+            return $uniq[0]
+          }
+
+          function Assert-SameVersion {
+            param([string]$Group, [string]$ActualLabel, [string]$Actual, [string]$RefLabel, [string]$Ref)
+            if ($Actual -ne $Ref) {
+              throw "doc-gate: [$Group] $ActualLabel is '$(Get-Safe $Actual)' but $RefLabel is '$(Get-Safe $Ref)' -- update $ActualLabel or move every $Group source in one commit"
+            }
+          }
+
+          $channel = Get-Claim (Join-Path $Root 'rust-toolchain.toml') `
+            '(?m)^(?!\s*#)\s*channel\s*=\s*"([^"]+)"' 'toolchain ground truth (channel)'
+          $cargoRv = Get-Claim (Join-Path $Root 'Cargo.toml') `
+            '(?m)^(?!\s*#)rust-version\s*=\s*"([^"]+)"' 'MSRV ground truth (rust-version)'
+
+          # Read the msrv pins from ci.yml the same job-aware way as ci.yml's
+          # own "Verify toolchain pins" step (walk job blocks, keep only the
+          # msrv job, skip comment lines), so pins owned by other jobs and
+          # version strings inside comments never match.
+          $ciPath = Join-Path $Root '.github\workflows\ci.yml'
+          if (-not (Test-Path -LiteralPath $ciPath)) {
+            throw "doc-gate: missing file $ciPath"
+          }
+          $msrvPin = $null
+          $msrvRun = $null
+          $job = $null
+          $inJobs = $false
+          foreach ($line in (Get-Content -LiteralPath $ciPath -Encoding UTF8)) {
+            if ($line -match '^\s*#') { continue }
+            if (-not $inJobs) {
+              if ($line -match '^jobs:\s*$') { $inJobs = $true }
+              continue
+            }
+            if ($line -match '^  ([A-Za-z0-9_-]+):\s*$') { $job = $Matches[1]; continue }
+            if ($job -ne 'msrv') { continue }
+            if (-not $msrvPin -and $line -match '^\s*toolchain:\s*([^#\s]+)') { $msrvPin = $Matches[1] }
+            if (-not $msrvRun -and $line -match 'cargo\s+\+([0-9][^#\s]*)') { $msrvRun = $Matches[1] }
+          }
+          if (-not $msrvPin) { throw 'doc-gate: no toolchain pin found in the ci.yml msrv job' }
+          if (-not $msrvRun) { throw 'doc-gate: no cargo +<ver> run line found in the ci.yml msrv job' }
+          Assert-StrictVersion 'ci.yml msrv toolchain pin' $msrvPin
+          Assert-StrictVersion 'ci.yml msrv run cargo +<ver>' $msrvRun
+          Assert-SameVersion 'msrv' 'ci.yml msrv toolchain pin' $msrvPin 'Cargo.toml rust-version' $cargoRv
+          Assert-SameVersion 'msrv' 'ci.yml msrv run cargo +<ver>' $msrvRun 'Cargo.toml rust-version' $cargoRv
+
+          # README claims, per-file anchors mirroring each file's actual
+          # sentence (see the step comment for the cross-group rule).
+          $readmes = @(
+            [pscustomobject]@{
+              File      = Join-Path $Root 'README.md'
+              Toolchain = 'pinned \*\*(\d+\.\d+\.\d+)\*\* toolchain from `rust-toolchain\.toml`'
+              Msrv      = 'MSRV\S{0,4}\s*Rust \*\*(\d+\.\d+\.\d+)\*\*'
+            }
+            [pscustomobject]@{
+              File      = Join-Path $Root 'README.zh-TW.md'
+              Toolchain = 'rust-toolchain\.toml`[^0-9]{0,40}\*\*(\d+\.\d+\.\d+)\*\*'
+              Msrv      = 'MSRV\S{0,4}\s*Rust \*\*(\d+\.\d+\.\d+)\*\*'
+            }
+          )
+          foreach ($r in $readmes) {
+            $name = Split-Path -Leaf $r.File
+            $tc = Get-Claim $r.File $r.Toolchain 'shipped-toolchain claim (wording: pinned **X.Y.Z** toolchain from rust-toolchain.toml)'
+            Assert-SameVersion 'toolchain' "$name toolchain claim" $tc 'rust-toolchain.toml channel' $channel
+            $msrv = Get-Claim $r.File $r.Msrv 'MSRV claim (wording: MSRV: Rust **X.Y.Z**)'
+            Assert-SameVersion 'msrv' "$name MSRV claim" $msrv 'Cargo.toml rust-version' $cargoRv
+          }
+
+          Write-Output "doc-gate: toolchain group consistent at $channel (rust-toolchain.toml channel, README.md, README.zh-TW.md)"
+          Write-Output "doc-gate: msrv group consistent at $cargoRv (Cargo.toml rust-version, ci.yml msrv toolchain pin and run line, README.md, README.zh-TW.md)"
