@@ -67,7 +67,13 @@ jobs:
         # a confusing no-match.
         shell: pwsh
         run: |
-          param([string]$Root = '.')
+          # Not a script-level param() block: Actions runs this body from a
+          # generated temp .ps1 whose first line is its own (not a comment),
+          # so param() could never be the first statement and pwsh calls it
+          # as a command. Actions' pwsh cwd is the workspace root already;
+          # DOC_GATE_ROOT is the local-harness override for synthetic trees.
+          $Root = '.'
+          if ($env:DOC_GATE_ROOT) { $Root = $env:DOC_GATE_ROOT }
 
           function Get-Safe {
             param([string]$Value)
