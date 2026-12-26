@@ -586,6 +586,11 @@ jobs:
           # so the published notes read as compact lists (one blank line
           # between groups).
           $notes = Get-Content release_notes.md -Raw
+          # Hard non-empty gate: a render with no bullet entries (cliff.toml
+          # drift or a git-cliff upgrade changing context attributes) must
+          # fail the job here, not publish empty release notes downstream.
+          # IsNullOrWhiteSpace is load-bearing: -Raw on a 0-byte file yields pipeline null, on which -notmatch never fires.
+          if ([string]::IsNullOrWhiteSpace($notes) -or $notes -notmatch '(?m)^- ') { throw 'release notes contain no entries; changelog template or git-cliff context attributes changed' }
           $notes = $notes -replace "(?m)^\r?\n(?=- )", ""
           $notes = $notes -replace "(\r?\n){3,}", "`n`n"
           Set-Content -Path release_notes.md -Value $notes -NoNewline -Encoding utf8
