@@ -47,9 +47,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Check documented versions against their pins
-        # Two groups, two ground truths, two different numbers. The groups
-        # are NEVER compared with each other (1.101.0 vs 1.99.1 today is the
-        # expected state, not drift):
+        # Two groups, two ground truths. Each group is compared only against
+        # its own ground truths; the groups are NEVER compared with each
+        # other. The two numbers may legitimately be equal or differ (each
+        # group moves on its own schedule) -- either is the expected state,
+        # not drift:
         #   toolchain: rust-toolchain.toml channel == both READMEs' "pinned
         #              **X.Y.Z** toolchain from rust-toolchain.toml" claim
         #   msrv:      Cargo.toml rust-version == ci.yml msrv job toolchain
