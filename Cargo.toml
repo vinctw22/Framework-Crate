@@ -2,7 +2,7 @@
 name = "framework-crate"
 version = "0.9.14"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.101.0"
 authors = ["Vincent Chang"]
 license = "MIT"
 

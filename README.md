@@ -455,7 +455,7 @@ cargo run --release
 
 This project is developed with AI coding agents (pair-programming / review / refactor assistance). Design decisions, hardware behavior, and releases are reviewed and owned by the maintainer.
 
-MSRV: Rust **1.99.1** (verified by the CI `msrv` job with `cargo +1.99.1 check --locked --all-targets`). Normal development and release builds use the pinned **1.101.0** toolchain from `rust-toolchain.toml`.
+MSRV: Rust **1.101.0** (verified by the CI `msrv` job with `cargo +1.101.0 check --locked --all-targets`). Normal development and release builds use the pinned **1.101.0** toolchain from `rust-toolchain.toml`.
 
 ```bash
 cargo fmt --check
