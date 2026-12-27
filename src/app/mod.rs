@@ -708,11 +708,38 @@ impl App {
                             }
                         }
                         // Capture BIOS defaults; do not write MSR without user request.
+                        // The three calls below are synchronous PawnIO/MSR
+                        // reads plus the first-run defaults-file write, so they
+                        // run on a blocking worker (same pattern as the
+                        // charge-limit apply above and the background CPU
+                        // power poll). PAWNIO_IO_TIMEOUT matches the single
+                        // PawnIO read paths; these are not stop+write+start
+                        // sequences. A timeout or failure only logs:
+                        // InitComplete is sent regardless and the periodic
+                        // refresh retries the BIOS-defaults capture.
                         if state.system.intel_cpu.load(Ordering::Acquire) {
-                            state.cpu_power.refresh();
-                            state.cpu_power.init_bios_defaults();
+                            let cpu_power = state.cpu_power.clone();
+                            let bios_capture = crate::util::spawn_blocking_with_timeout(
+                                crate::util::PAWNIO_IO_TIMEOUT,
+                                move || {
+                                    cpu_power.refresh();
+                                    cpu_power.init_bios_defaults();
+                                },
+                            )
+                            .await;
+                            if let Err(e) = bios_capture {
+                                warn!("BIOS defaults capture failed: {}", e);
+                            }
                         } else if state.system.amd_cpu.load(Ordering::Acquire) {
-                            state.cpu_power.refresh_amd();
+                            let cpu_power = state.cpu_power.clone();
+                            let amd_capture = crate::util::spawn_blocking_with_timeout(
+                                crate::util::PAWNIO_IO_TIMEOUT,
+                                move || cpu_power.refresh_amd(),
+                            )
+                            .await;
+                            if let Err(e) = amd_capture {
+                                warn!("AMD power snapshot capture failed: {}", e);
+                            }
                         }
                         Message::InitComplete
                     }
