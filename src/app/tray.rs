@@ -156,11 +156,26 @@ impl App {
                         // ioctl stuck in the driver must not freeze the UI.
                         Some(Task::perform(
                             async move {
-                                let _guard = crate::util::cpu_power_mutex().lock().await;
+                                // Hand the mutex guard *into* the blocking
+                                // closure (same structure as tasks.rs
+                                // `stop_sync_inner` and cpu_power.rs
+                                // `apply_profile_task`): util.rs documents
+                                // that on timeout the blocking thread keeps
+                                // running to completion, so a guard dropped
+                                // by the async side would release the lock
+                                // while this stop/refresh/start sequence is
+                                // still writing MSRs, letting a follow-up
+                                // Apply/Reset write the same registers
+                                // concurrently. With the guard owned by the
+                                // closure, the mutex is held until the
+                                // hardware sequence really ends; the async
+                                // timeout only reports failure.
+                                let guard = crate::util::cpu_power_mutex().lock().await;
                                 let task_state = cpu_power.clone();
                                 let result = crate::util::spawn_blocking_with_timeout(
                                     crate::util::PAWNIO_SYNC_TIMEOUT,
                                     move || {
+                                        let _guard = guard;
                                         // Re-read intent after acquiring the mutex:
                                         // a Stop pressed while we waited must win.
                                         let was_sync =
@@ -198,5 +213,56 @@ impl App {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Lock-holding contract test for
+    /// `util::spawn_blocking_with_timeout`, the same helper the
+    /// PowerResumed re-assert path above relies on. It exercises the
+    /// helper's documented semantics directly: when the async side times
+    /// out the blocking closure keeps running, and a guard it owns is
+    /// only released when the closure completes, so a successor trying to
+    /// take the same mutex stays locked out while the first sequence is
+    /// still in flight. This verifies the util contract alone; it does
+    /// not pin any specific call-site structure.
+    #[tokio::test]
+    async fn timed_out_blocking_closure_keeps_mutex_until_it_completes() {
+        // `leak` mirrors the production shape: `util::cpu_power_mutex()` is
+        // a `&'static` mutex (util.rs), and only a guard over a `'static`
+        // mutex can move into a `'static` blocking closure.
+        let lock: &'static tokio::sync::Mutex<()> =
+            Box::leak(Box::new(tokio::sync::Mutex::new(())));
+        let guard = lock.lock().await;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let result = crate::util::spawn_blocking_with_timeout(
+            std::time::Duration::from_millis(10),
+            move || {
+                // Outlives the timeout, mirroring a stuck stop/refresh/start
+                // sequence on resume.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                // Release the guard before signalling completion so the
+                // final try_lock below cannot race the closure's own drop.
+                drop(guard);
+                let _ = done_tx.send(());
+            },
+        )
+        .await;
+
+        assert!(result.is_err(), "async side must report the timeout");
+        assert!(
+            lock.try_lock().is_err(),
+            "the timed-out closure must still own the mutex while it runs"
+        );
+
+        done_rx
+            .recv()
+            .expect("blocking closure runs to completion after timeout");
+        assert!(
+            lock.try_lock().is_ok(),
+            "mutex must be free once the blocking sequence has ended"
+        );
     }
 }
