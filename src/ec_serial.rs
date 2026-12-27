@@ -23,7 +23,9 @@
 //!   instead of queueing behind a hung driver. Existing callers already
 //!   treat that substring as backpressure, not failure.
 //! - Panics in hardware code surface as `Err`, never as a wedged worker:
-//!   the JoinError is mapped to a reply and the loop continues.
+//!   the JoinError is mapped to a reply and the loop continues. The reply
+//!   carries the panic payload text, and a poisoned-mutex payload is
+//!   escalated with a permanent-failure hint (see `ec_guard`).
 //! - Driver calls run on a dedicated runtime, not the shared blocking pool.
 //!   A hung EC ioctl therefore cannot starve winget/PowerShell/config-save
 //!   work (or vice versa). The worker still waits for the stuck call to
@@ -208,7 +210,39 @@ async fn worker_loop(mut rx: mpsc::Receiver<Job>, writes_closed: &'static Atomic
         };
         match joined {
             Ok(any) => send_reply(reply, JobReply::Value(any)),
-            Err(e) => send_reply(reply, JobReply::Failed(format!("EC task panicked: {e}"))),
+            Err(e) => {
+                // Panic capture at the existing panic -> Failed conversion;
+                // the reply shape and the loop's FIFO semantics are
+                // unchanged. JoinError's Display only says "panicked", while
+                // the payload carries the real panic text, so pull it out
+                // (`into_panic` is valid exactly when `is_panic`; the
+                // blocking task is never cancelled). Poison escalation keys
+                // on the process-wide flag first: any capture point (this
+                // worker, the handover/cleanup sequences, an init site) may
+                // have already learned the truth from its own payload, and
+                // JoinError text may lose detail. Text classifies only when
+                // the flag is still unset; the reply shape never changes and
+                // no caller branches on reply text.
+                let detail = if e.is_panic() {
+                    let payload = e.into_panic();
+                    crate::ec_guard::panic_payload_text(&payload)
+                } else {
+                    format!("{e}")
+                };
+                let poisoned = crate::ec_guard::global_is_poisoned() || {
+                    let from_text = crate::ec_guard::is_poisoned_panic_text(&detail);
+                    if from_text {
+                        crate::ec_guard::mark_global_poisoned();
+                    }
+                    from_text
+                };
+                let job_reply = if poisoned {
+                    JobReply::Failed(crate::ec_guard::worker_poisoned_reply_text(&detail))
+                } else {
+                    JobReply::Failed(crate::ec_guard::worker_panic_reply_text(&detail))
+                };
+                send_reply(reply, job_reply);
+            }
         }
     }
 }
@@ -684,6 +718,51 @@ mod tests {
         );
     }
 
+    /// Panic quarantine (poisoned dependency mutex, end-to-end): a worker
+    /// panic whose payload is a real poisoned-mutex panic (the shape the EC
+    /// dependency produces once its global device mutex is poisoned) must
+    /// surface to the caller as `Failed` with an explicit permanent-failure
+    /// hint, and must not kill the worker. The Failed shape and FIFO
+    /// behaviour are unchanged; only the message is classified.
+    #[tokio::test]
+    async fn poisoned_worker_panic_escalates_failed_message() {
+        let poisoned: &'static std::sync::Mutex<u32> =
+            Box::leak(Box::new(std::sync::Mutex::new(0u32)));
+        let _ = std::panic::catch_unwind(|| {
+            let _locked = poisoned.lock().unwrap();
+            panic!("poison the stand-in device mutex");
+        });
+        let mock = Arc::new(MockEc::new());
+        let client: Arc<dyn EcHw> = mock.clone();
+        let (tx, worker) = local_worker();
+        let c = client.clone();
+        let r: Result<(), DispatchError> =
+            dispatch(&tx, "poisoned", Duration::from_secs(5), c, move |_| {
+                let _locked = poisoned.lock().unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&r, Err(DispatchError::Failed(m))
+                if m.contains("poisoned") && m.contains("permanently dead")
+                    && m.contains("restart Framework Crate")),
+            "poisoned payload must escalate the Failed message, got {r:?}"
+        );
+        // Message classification must not change failure semantics: the
+        // worker survives and later ops still dispatch.
+        let c = client.clone();
+        dispatch(&tx, "after", Duration::from_secs(5), c, move |ec| {
+            ec.set_fan_duty(10, None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["set_fan_duty(10,None)".to_string()]
+        );
+        assert!(!worker.is_finished(), "worker must survive the panic");
+    }
+
     /// Failure-mode regression (audit follow-up): the blocking submit path
     /// behind `exec_blocking` (its `recv_timeout`) must report `TimedOut`
     /// against a hung driver without wedging the worker. `exec_blocking`
@@ -770,5 +849,51 @@ mod tests {
             rebuilt
         };
         drop(rebuilt);
+    }
+
+    /// Cross-capture escalation: once any capture point (here simulated as
+    /// a `catch_ec_panic` quarantine over a poisoned mutex — the shape that
+    /// set the process-wide flag before the dispatcher ever sees the
+    /// payload) has recorded the poison, a later worker panic surfaces the
+    /// permanent-state hint even when its own payload text is plain. The
+    /// reply stays `Failed` and the worker keeps serving; the escalation
+    /// reads the flag, not a string.
+    #[tokio::test]
+    async fn global_poison_flag_drives_reply_escalation() {
+        let poisoned: &'static std::sync::Mutex<u32> =
+            Box::leak(Box::new(std::sync::Mutex::new(0u32)));
+        let _ = std::panic::catch_unwind(|| {
+            let _held = poisoned.lock().unwrap();
+            panic!("poison the stand-in device mutex");
+        });
+        let init = crate::ec_guard::catch_ec_panic(|| {
+            let _locked = poisoned.lock().unwrap();
+        });
+        assert!(
+            init.is_err(),
+            "a capture hitting the poisoned mutex must surface as Err"
+        );
+        assert!(
+            crate::ec_guard::global_is_poisoned(),
+            "the capturing guard must mark the process-wide flag"
+        );
+
+        let mock = Arc::new(MockEc::new());
+        let client: Arc<dyn EcHw> = mock.clone();
+        let (tx, worker) = local_worker();
+        let r: Result<(), DispatchError> =
+            dispatch(&tx, "plain-panic", Duration::from_secs(5), client, |_| {
+                panic!("plain payload after the plane died")
+            })
+            .await;
+        assert!(
+            matches!(&r, Err(DispatchError::Failed(m))
+                if m.contains("permanently dead") && m.contains("restart Framework Crate")),
+            "flag must escalate even a plain-payload panic, got {r:?}"
+        );
+        assert!(
+            !worker.is_finished(),
+            "worker task must survive a panicking job"
+        );
     }
 }
