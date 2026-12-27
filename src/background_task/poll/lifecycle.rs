@@ -80,11 +80,20 @@ pub(in crate::background_task) fn phase_resume(state: &AppState, poll: &mut Poll
         {
             handle.spawn(async move {
                 // Serialize with the UI Apply/reset path; otherwise a resume
-                // re-assert can overwrite a newer user write.
-                let _guard = crate::util::cpu_power_mutex().lock().await;
+                // re-assert can overwrite a newer user write. Hand the guard
+                // *into* the blocking closure (as tasks.rs `stop_sync_inner`
+                // and cpu_power.rs `apply_profile_task` do): util.rs
+                // documents that on timeout the blocking thread keeps running
+                // to completion, so a guard dropped by the async side would
+                // release the lock while this MSR write is still in flight
+                // and let a later Apply/Reset race it.
+                let guard = crate::util::cpu_power_mutex().lock().await;
                 let result = crate::util::spawn_blocking_with_timeout(
                     crate::util::PAWNIO_SYNC_TIMEOUT,
-                    move || crate::cpu_power::write_msr_pl1_pl2_public(params),
+                    move || {
+                        let _guard = guard;
+                        crate::cpu_power::write_msr_pl1_pl2_public(params)
+                    },
                 )
                 .await;
                 match result {
