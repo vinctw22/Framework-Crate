@@ -14,7 +14,7 @@
 //! session that cannot confirm the GUI state (session 0) makes the mode exit
 //! 1 without touching hardware, unless `--force` bypasses the gate outright.
 
-use crate::cli::{EcClient, EcHw};
+use crate::cli::EcHw;
 use crate::system_info::{CleanupGuardDenied, SingleInstanceGuard};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
@@ -136,39 +136,118 @@ fn run_with_guard(
 }
 
 fn run_inner() -> i32 {
+    // Structurally ordered composition: the EC phase and the CPU-power/AMD
+    // phase always both run, in order. Neither an EC error nor a quarantined
+    // EC panic can skip a host restore step — `run_restore` has no early
+    // return, and a regression test pins the composition (the pre-fix code
+    // let an EC-side unwind jump over every step below it).
+    run_restore(run_ec_restore, run_host_restore)
+}
+
+/// Combines the two restore phases' exit codes without allowing either to
+/// short-circuit the other: both closures run, the worst rc wins
+/// (cleanup has no partial-apply code; 1 = something was left behind).
+fn run_restore(ec_phase: impl FnOnce() -> i32, host_phase: impl FnOnce() -> i32) -> i32 {
+    let ec_rc = ec_phase();
+    let host_rc = host_phase();
+    ec_rc.max(host_rc)
+}
+
+/// EC connect + command sequence with panic quarantine at both points.
+///
+/// Connect: a poisoned EC dependency mutex makes `EcClient::new()` panic;
+/// `ec_guard::ec_client_new` catches it as an `Err` so this site's error
+/// aggregation keeps working (log + rc=1, host restore steps still run).
+/// Sequence: `run_ec_commands` quarantines the commands themselves, since
+/// the same mutex can poison mid-sequence after a successful connect.
+/// Catching is not detox (the poisoned mutex stays poisoned in this
+/// process); these captures only keep the worker alive and honest.
+fn run_ec_restore() -> i32 {
+    match crate::ec_guard::ec_client_new() {
+        Ok(ec) => run_ec_commands(&ec, &mut crate::fallback_log),
+        Err(e) => {
+            crate::fallback_log(&format!("uninstall-cleanup: EC connect failed: {e}"));
+            1
+        }
+    }
+}
+
+/// The EC command sequence of `--cleanup` as a pure function over the
+/// `EcHw` seam, under panic quarantine with step bookkeeping.
+///
+/// On a panic the log names the panicking step, the steps that completed,
+/// and the steps not reached; the phase contributes rc=1 (the uninstall
+/// left something behind — a quarantined panic never reports success).
+/// Control flow keys off the step bookkeeping, never off the payload text.
+fn run_ec_commands(ec: &dyn EcHw, log: &mut dyn FnMut(&str)) -> i32 {
+    const STEPS: [&str; 3] = [
+        "fan restore",
+        "charge limit restore",
+        "charge limit readback",
+    ];
+    let mut completed: Vec<&'static str> = Vec::new();
+    let mut step_idx = 0usize;
     let mut rc = 0;
-
-    match EcClient::new() {
-        Ok(ec) => {
-            if let Err(e) = ec.autofanctrl() {
-                crate::fallback_log(&format!("uninstall-cleanup: fan restore failed: {e}"));
-                rc = 1;
-            } else {
-                crate::fallback_log("uninstall-cleanup: fan restored to firmware");
+    let sequence = crate::ec_guard::catch_ec_panic(|| {
+        // `step_idx` starts at 0 = fan restore: a panic in the first step
+        // must be attributed to it (the assignments below only advance it).
+        match ec.autofanctrl() {
+            Ok(()) => {
+                completed.push(STEPS[0]);
+                log("uninstall-cleanup: fan restored to firmware");
             }
-
-            if let Err(e) = ec.charge_limit_restore() {
-                crate::fallback_log(&format!(
-                    "uninstall-cleanup: charge limit restore failed: {e}"
-                ));
+            Err(e) => {
+                log(&format!("uninstall-cleanup: fan restore failed: {e}"));
                 rc = 1;
-            } else {
+            }
+        }
+        step_idx = 1;
+        match ec.charge_limit_restore() {
+            Ok(()) => {
+                completed.push(STEPS[1]);
+                // The readback rides the same driver mutex as the commands:
+                // it can be the step that panics, hence inside the
+                // quarantine. Its failure stays diagnostic-only (the
+                // restore itself already landed), matching pre-fix behavior.
+                step_idx = 2;
                 match ec.charge_limit_get() {
-                    Ok((min, max)) => crate::fallback_log(&format!(
-                        "uninstall-cleanup: charge limit disabled; EC reports min={min}% max={max}%"
-                    )),
-                    Err(e) => crate::fallback_log(&format!(
+                    Ok((min, max)) => {
+                        completed.push(STEPS[2]);
+                        log(&format!(
+                            "uninstall-cleanup: charge limit disabled; EC reports min={min}% max={max}%"
+                        ));
+                    }
+                    Err(e) => log(&format!(
                         "uninstall-cleanup: charge limit disabled; readback failed: {e}"
                     )),
                 }
             }
+            Err(e) => {
+                log(&format!(
+                    "uninstall-cleanup: charge limit restore failed: {e}"
+                ));
+                rc = 1;
+            }
         }
-        Err(e) => {
-            crate::fallback_log(&format!("uninstall-cleanup: EC connect failed: {e}"));
-            rc = 1;
-        }
+    });
+    if let Err(detail) = sequence {
+        let step = STEPS[step_idx];
+        log(&format!(
+            "uninstall-cleanup: EC sequence panicked during {step}: {detail}"
+        ));
+        log(&format!(
+            "uninstall-cleanup: EC steps completed before the panic: [{}]; not reached: [{}]",
+            completed.join(", "),
+            STEPS[step_idx + 1..].join(", ")
+        ));
+        rc = 1;
     }
+    rc
+}
 
+/// CPU-power and AMD restore: never skipped on any EC outcome.
+fn run_host_restore() -> i32 {
+    let mut rc = 0;
     match crate::cpu_power::CpuPowerState::restore_persisted_bios_defaults() {
         Ok(()) => crate::fallback_log("uninstall-cleanup: CPU power restored to BIOS defaults"),
         Err(e) => {
@@ -201,7 +280,6 @@ fn run_inner() -> i32 {
             "uninstall-cleanup: config load failed; AMD CPU power untouched: {e}"
         )),
     }
-
     rc
 }
 
@@ -407,5 +485,89 @@ mod tests {
             crate::system_info::acquire_cleanup_guard().is_ok(),
             "returning from the cleanup run must release the mutex"
         );
+    }
+
+    fn run_ec_cmds_capturing(
+        mock: &std::sync::Arc<crate::cli::ec_wrapper::tests::MockEc>,
+        lines: &std::sync::Mutex<Vec<String>>,
+    ) -> i32 {
+        run_ec_commands(&**mock, &mut |l| lines.lock().unwrap().push(l.to_string()))
+    }
+
+    /// Cleanup sequence-quarantine regression: a poisoned-
+    /// mutex panic at `charge_limit_restore` must be quarantined with an
+    /// honest step record (fan landed, readback not reached) and rc=1.
+    /// Pre-fix the panic unwound the restore worker past this point, and
+    /// the CPU-power/AMD phases below were silently skipped while rc 1
+    /// masked that the restore had not completed.
+    #[test]
+    fn ec_sequence_panic_records_steps_and_fails_the_phase() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.panic_at("charge_limit_restore");
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_ec_cmds_capturing(&mock, &lines);
+        let joined = lines.lock().unwrap().join("\n");
+        assert_eq!(rc, 1, "log:\n{joined}");
+        assert!(
+            joined.contains("panicked during charge limit restore"),
+            "{joined}"
+        );
+        assert!(joined.contains("permanently dead"), "{joined}");
+        assert!(
+            joined.contains("completed before the panic: [fan restore]"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("not reached: [charge limit readback]"),
+            "{joined}"
+        );
+    }
+
+    /// The hard safety invariant, pinned: with the EC phase panicking (the
+    /// exact payload from the poisoned dependency mutex), the CPU-power/
+    /// AMD restore phase still runs and the combined rc fails honestly.
+    /// The quarantine is proven closed by this test merely completing —
+    /// an escaping panic would abort the test, not pass it.
+    #[test]
+    fn ec_phase_panic_still_runs_host_restore_phase() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.panic_at("autofanctrl");
+        let lines = std::sync::Mutex::new(Vec::new());
+        let host_ran = std::sync::atomic::AtomicBool::new(false);
+        let rc = run_restore(
+            || run_ec_cmds_capturing(&mock, &lines),
+            || {
+                host_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                0
+            },
+        );
+        assert_eq!(rc, 1);
+        assert!(
+            host_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "CPU-power/AMD restore must run on the EC panic path"
+        );
+    }
+
+    /// Composition matrix: both phases always run, worst rc wins, no
+    /// early return in either direction.
+    #[test]
+    fn run_restore_runs_both_phases_and_merges_rc() {
+        let order = std::sync::Mutex::new(Vec::new());
+        let cases = [(0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)];
+        for (ec_rc, host_rc, want) in cases {
+            order.lock().unwrap().clear();
+            let rc = run_restore(
+                || {
+                    order.lock().unwrap().push("ec");
+                    ec_rc
+                },
+                || {
+                    order.lock().unwrap().push("host");
+                    host_rc
+                },
+            );
+            assert_eq!(rc, want, "ec={ec_rc} host={host_rc}");
+            assert_eq!(*order.lock().unwrap(), vec!["ec", "host"]);
+        }
     }
 }

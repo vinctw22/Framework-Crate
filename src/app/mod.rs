@@ -651,7 +651,16 @@ impl App {
             async move {
                 match crate::util::spawn_blocking_with_timeout(
                     crate::util::EC_IO_TIMEOUT,
-                    cli::EcClient::new,
+                    // Fourth EC client creation point: same panic
+                    // quarantine as the other three (poisoned dependency
+                    // mutex -> classified Err, no escaping panic). Before,
+                    // a poison panic here surfaced only as the generic
+                    // JoinError text through spawn_blocking_with_timeout;
+                    // now the permanent-state hint reaches the same error
+                    // branch verbatim. Control flow is unchanged: panic
+                    // takes the exact `Ok(Err(..))` arm an ioctl failure
+                    // already takes.
+                    crate::ec_guard::ec_client_new,
                 )
                 .await
                 {

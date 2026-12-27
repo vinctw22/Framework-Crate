@@ -33,7 +33,22 @@ pub(in crate::background_task) async fn phase_ensure_ec(
             let state_cl = state.clone();
             match crate::util::spawn_blocking_with_timeout(crate::util::EC_IO_TIMEOUT, move || {
                 let _permit = permit;
-                cli::EcClient::new()
+                // Panic quarantine (EC dependency mutex poisoning): the EC
+                // dependency can panic in `EcClient::new()` once its global
+                // device mutex is poisoned. Even before this guard an
+                // escaping panic did not kill this task — spawn_blocking_-
+                // with_timeout already converts it into an `Err` — but that
+                // path lost the payload ("Task panicked", no reason). The
+                // point of `ec_guard::ec_client_new` here is the classified
+                // poison message with the permanent-state hint, which then
+                // flows into the existing `Ok(Err)` arm below
+                // (cli_available=false -> global banner); no new polling
+                // path is introduced. Safe across the unwind boundary
+                // because this closure only creates a fresh client (the
+                // `check_mem_magic` probe is a pure read), exposing no
+                // corrupted compound invariant. Catching is not detox: the
+                // poisoned dependency mutex is not recoverable in-process.
+                crate::ec_guard::ec_client_new()
             })
             .await
             {

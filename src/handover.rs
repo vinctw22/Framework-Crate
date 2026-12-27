@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use crate::cli::{EcClient, EcHw};
+use crate::cli::EcHw;
 
 /// Exit codes: 0 = done or deliberately skipped, 1 = cannot talk to the EC,
 /// 2 = EC connected but a command failed.
@@ -502,7 +502,19 @@ fn run_ec_phase(config_path: Option<&Path>, charge_limit: Option<u8>, trace: &Tr
             }
         }
     };
-    let ec = match EcClient::new() {
+    // Panic quarantine (EC dependency mutex poisoning): a poisoned EC
+    // dependency mutex makes `EcClient::new()` panic, which used to unwind
+    // this worker thread and leave the timeout parent with only "worker
+    // exited without a result" (EC_PARTIAL, exit 2). `ec_guard::
+    // ec_client_new` catches the panic as an `Err` so it takes the exact
+    // branch below that an ioctl connect error already takes (trace +
+    // EC_UNAVAILABLE): non-panic paths are unchanged; the panic path now
+    // exits 1 instead of 2, replacing the stale "command failed" code with
+    // this file's accurate "cannot talk to the EC" code. Safe across the
+    // unwind boundary because the closure only creates a fresh client;
+    // catching is not detox (the poisoned mutex stays poisoned in this
+    // process).
+    let ec = match crate::ec_guard::ec_client_new() {
         Ok(ec) => ec,
         Err(e) => {
             trace.line(&format!("handover: EC connect failed: {e}"));
@@ -515,38 +527,98 @@ fn run_ec_phase(config_path: Option<&Path>, charge_limit: Option<u8>, trace: &Tr
         trace.line(&format!("handover: {reason} before EC writes; skipping"));
         return OK;
     }
+    let rc = run_ec_commands(&ec, limit, &mut |line| trace.line(line));
+    trace.line(&format!("handover: done rc={rc}"));
+    rc
+}
+
+/// The command sequence `--handover` applies to the EC, as a pure function
+/// over the `EcHw` seam, under panic quarantine (the sequence-level
+/// counterpart of the connect-point guard above: the same poisoned
+/// dependency mutex can strike on any command after connect succeeded).
+///
+/// A panic mid-sequence must not unwind this worker — that used to leave
+/// the timeout parent with only "worker exited without a result"
+/// (EC_PARTIAL, exit 2) and no record of which commands had actually
+/// landed. Inside the quarantine every step is bookkept so the exit code
+/// stays honest per this file's header:
+///
+/// - nothing completed when the panic struck → [`EC_UNAVAILABLE`]: no
+///   command demonstrably landed; do not claim "partially applied";
+/// - at least one step completed → [`EC_PARTIAL`]: the EC did move, the
+///   sequence is incomplete.
+///
+/// Never `OK` on a panic. The captured payload text (poison-classified by
+/// `ec_guard`, message-only) is logged; the log also names the panicking
+/// step plus completed/not-reached steps. Control flow keys off the step
+/// bookkeeping, never off the text.
+fn run_ec_commands(ec: &dyn EcHw, limit: Option<u8>, log: &mut dyn FnMut(&str)) -> i32 {
+    const STEPS: [&str; 3] = ["autofanctrl", "fan readback", "charge limit"];
+    let mut completed: Vec<&'static str> = Vec::new();
+    let mut step_idx = 0usize;
     let mut rc = OK;
-    match ec.autofanctrl() {
-        Ok(()) => trace.line("handover: autofanctrl ok (fan back to firmware)"),
-        Err(e) => {
-            trace.line(&format!("handover: autofanctrl failed: {e}"));
-            rc = EC_PARTIAL;
-        }
-    }
-    // Read the fans back so the log shows what the EC reports after the
-    // switch, not just that the command returned success.
-    match ec.thermal() {
-        Ok(data) if !data.fans.is_empty() => {
-            let rpms: Vec<String> = data
-                .fans
-                .iter()
-                .map(|fan| format!("{}={}rpm", fan.name, fan.rpm))
-                .collect();
-            trace.line(&format!("handover: fan readback {}", rpms.join(", ")));
-        }
-        Ok(_) => trace.line("handover: fan readback returned no fans"),
-        Err(e) => trace.line(&format!("handover: fan readback failed: {e}")),
-    }
-    if let Some(pct) = limit {
-        match ec.charge_limit_set(0, pct) {
-            Ok(()) => trace.line(&format!("handover: charge limit {pct}% applied")),
+    let sequence = crate::ec_guard::catch_ec_panic(|| {
+        // `step_idx` starts at 0 = autofanctrl: a panic in the first step
+        // must be attributed to it (the assignment below only advances it).
+        match ec.autofanctrl() {
+            Ok(()) => {
+                completed.push(STEPS[0]);
+                log("handover: autofanctrl ok (fan back to firmware)");
+            }
             Err(e) => {
-                trace.line(&format!("handover: charge limit {pct}% failed: {e}"));
+                log(&format!("handover: autofanctrl failed: {e}"));
                 rc = EC_PARTIAL;
             }
         }
+        // Read the fans back so the log shows what the EC reports after the
+        // switch, not just that the command returned success.
+        step_idx = 1;
+        match ec.thermal() {
+            Ok(data) if !data.fans.is_empty() => {
+                completed.push(STEPS[1]);
+                let rpms: Vec<String> = data
+                    .fans
+                    .iter()
+                    .map(|fan| format!("{}={}rpm", fan.name, fan.rpm))
+                    .collect();
+                log(&format!("handover: fan readback {}", rpms.join(", ")));
+            }
+            Ok(_) => {
+                completed.push(STEPS[1]);
+                log("handover: fan readback returned no fans");
+            }
+            Err(e) => log(&format!("handover: fan readback failed: {e}")),
+        }
+        if let Some(pct) = limit {
+            step_idx = 2;
+            match ec.charge_limit_set(0, pct) {
+                Ok(()) => {
+                    completed.push(STEPS[2]);
+                    log(&format!("handover: charge limit {pct}% applied"));
+                }
+                Err(e) => {
+                    log(&format!("handover: charge limit {pct}% failed: {e}"));
+                    rc = EC_PARTIAL;
+                }
+            }
+        }
+    });
+    if let Err(detail) = sequence {
+        let step = STEPS[step_idx];
+        log(&format!(
+            "handover: EC sequence panicked during {step}: {detail}"
+        ));
+        log(&format!(
+            "handover: steps completed before the panic: [{}]; not reached: [{}]",
+            completed.join(", "),
+            STEPS[step_idx + 1..].join(", ")
+        ));
+        rc = if completed.is_empty() {
+            EC_UNAVAILABLE
+        } else {
+            EC_PARTIAL
+        };
     }
-    trace.line(&format!("handover: done rc={rc}"));
     rc
 }
 
@@ -698,5 +770,130 @@ mod tests {
             )
         );
         assert!(Path::new(&queried).is_absolute(), "image path is absolute");
+    }
+
+    fn run_cmds_with_panic(
+        mock: &std::sync::Arc<crate::cli::ec_wrapper::tests::MockEc>,
+        limit: Option<u8>,
+        lines: &std::sync::Mutex<Vec<String>>,
+    ) -> i32 {
+        run_ec_commands(&**mock, limit, &mut |l| {
+            lines.lock().unwrap().push(l.to_string())
+        })
+    }
+
+    /// Sequence-quarantine regression: a panic in the FIRST
+    /// command of the handover sequence (payload: the dependency's real
+    /// poisoned-mutex text) must be quarantined, land on EC_UNAVAILABLE
+    /// (nothing applied — exit 2 would overstate "partially applied"), and
+    /// log the panicking step plus the not-reached steps. Before the fix
+    /// this unwound the worker and the timeout parent reported EC_PARTIAL
+    /// with no step record.
+    #[test]
+    fn mid_sequence_panic_at_first_command_reports_ec_unavailable() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.panic_at("autofanctrl");
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&mock, Some(80), &lines);
+        let lines = lines.lock().unwrap();
+        let joined = lines.join("\n");
+        assert_eq!(rc, EC_UNAVAILABLE, "log:\n{joined}");
+        assert!(joined.contains("panicked during autofanctrl"), "{joined}");
+        assert!(joined.contains("permanently dead"), "{joined}");
+        assert!(
+            joined.contains("not reached: [fan readback, charge limit]"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("completed before the panic: []"),
+            "nothing landed, the completed record must be empty: {joined}"
+        );
+        // A panic report must never claim application success.
+        assert!(!joined.contains("applied"), "{joined}");
+    }
+
+    /// Sequence-quarantine regression (late panic): with earlier commands
+    /// landed, a panic at
+    /// the last command is honestly EC_PARTIAL with a completed record —
+    /// never OK, and never EC_UNAVAILABLE (the EC demonstrably moved).
+    #[test]
+    fn mid_sequence_panic_after_landed_commands_reports_ec_partial() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.panic_at("charge_limit_set");
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&mock, Some(80), &lines);
+        let lines = lines.lock().unwrap();
+        let joined = lines.join("\n");
+        assert_eq!(rc, EC_PARTIAL, "log:\n{joined}");
+        assert!(joined.contains("panicked during charge limit"), "{joined}");
+        assert!(
+            joined.contains("completed before the panic: [autofanctrl, fan readback]"),
+            "{joined}"
+        );
+        // FIFO order of the commands that did run is unchanged.
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec![
+                "autofanctrl".to_string(),
+                "thermal".to_string(),
+                "charge_limit_set(0,80)".to_string()
+            ]
+        );
+    }
+
+    /// Exit-code honesty is payload-independent: the same panicking step
+    /// yields the same rc whether the payload is the poisoned-mutex text
+    /// or any other panic — the classification text never drives control
+    /// flow (annotation #4 as an executable contract).
+    #[test]
+    fn panic_exit_code_is_identical_for_poison_and_plain_payloads() {
+        let poison = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        poison.panic_at("autofanctrl"); // payload: the real PoisonError text
+        let lines_p = std::sync::Mutex::new(Vec::new());
+        let rc_poison = run_cmds_with_panic(&poison, Some(80), &lines_p);
+
+        let plain = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        plain.panic_at_plain("autofanctrl"); // same step, non-poison payload
+        let lines_n = std::sync::Mutex::new(Vec::new());
+        let rc_plain = run_cmds_with_panic(&plain, Some(80), &lines_n);
+
+        let joined_p = lines_p.lock().unwrap().join("\n");
+        let joined_n = lines_n.lock().unwrap().join("\n");
+        // Same step position => same exit code, regardless of payload;
+        // only the message differs (hint on the poison payload alone).
+        assert_eq!(rc_poison, rc_plain, "poison log:\n{joined_p}");
+        assert_eq!(rc_poison, EC_UNAVAILABLE);
+        assert!(joined_p.contains("permanently dead"), "{joined_p}");
+        assert!(!joined_n.contains("permanently dead"), "{joined_n}");
+        // Step bookkeeping lines are byte-identical.
+        let step_p: Vec<&str> = joined_p
+            .lines()
+            .filter(|l| l.contains("not reached"))
+            .collect();
+        let step_n: Vec<&str> = joined_n
+            .lines()
+            .filter(|l| l.contains("not reached"))
+            .collect();
+        assert_eq!(step_p, step_n);
+    }
+
+    /// No panic, no error: the sequence still returns OK and applies in
+    /// order (guard against the quarantine changing normal semantics).
+    #[test]
+    fn clean_sequence_keeps_ok_and_fifo_order() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&mock, Some(80), &lines);
+        assert_eq!(rc, OK);
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec![
+                "autofanctrl".to_string(),
+                "thermal".to_string(),
+                "charge_limit_set(0,80)".to_string()
+            ]
+        );
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(joined.contains("charge limit 80% applied"), "{joined}");
     }
 }

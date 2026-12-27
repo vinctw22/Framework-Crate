@@ -484,6 +484,11 @@ pub trait EcHw: Send + Sync {
     fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<(), String>;
     /// Restores the EC/BIOS charge limit instead of applying an app value.
     fn charge_limit_restore(&self) -> Result<(), String>;
+    /// Reads the EC charge limit (min, max) for cleanup diagnostics. Part
+    /// of the `EcHw` seam (not an `EcClient`-inherent helper) because the
+    /// uninstall-cleanup sequence runs the readback inside its panic
+    /// quarantine, where a scripted fake must stand in for it.
+    fn charge_limit_get(&self) -> Result<(u8, u8), String>;
     fn pd_ports(&self) -> SmallVec<[UsbCPort; 4]>;
     /// Liveness ping: cheap EC echo used as a tiebreaker before tearing
     /// down the client after repeated read failures.
@@ -599,13 +604,6 @@ impl EcClient {
         ec.check_mem_magic()
             .map_err(|e| format!("EC initialization failed: {:?}", e))?;
         Ok(Self { ec })
-    }
-
-    /// Reads the EC charge limit (min, max) for cleanup diagnostics.
-    pub fn charge_limit_get(&self) -> Result<(u8, u8), String> {
-        self.ec
-            .get_charge_limit()
-            .map_err(|e| format!("Failed to read charge limit: {:?}", e))
     }
 }
 
@@ -893,6 +891,12 @@ impl EcHw for EcClient {
             )
             .map_err(|e| format!("Failed to restore charge limit: {:?}", e))?;
         Ok(())
+    }
+
+    fn charge_limit_get(&self) -> Result<(u8, u8), String> {
+        self.ec
+            .get_charge_limit()
+            .map_err(|e| format!("Failed to read charge limit: {:?}", e))
     }
 
     fn pd_ports(&self) -> SmallVec<[UsbCPort; 4]> {
@@ -1191,6 +1195,13 @@ pub(crate) mod tests {
         /// When set, `thermal` fails: drives the unified thermal-failure
         /// verdict through the command-error arm in phase tests.
         pub fail_thermal: std::sync::atomic::AtomicBool,
+        /// When Some, the named method panics with the stored payload
+        /// instead of recording — drives the panic quarantine of the
+        /// handover/cleanup EC command sequences (mid-sequence panic must
+        /// not skip later steps or lie in the exit code) and the
+        /// payload-independence of the exit codes. `None` — every
+        /// pre-existing construction — disables this.
+        pub panic_at: std::sync::Mutex<Option<(String, String)>>,
     }
 
     impl MockEc {
@@ -1201,6 +1212,7 @@ pub(crate) mod tests {
                 hang: std::sync::atomic::AtomicBool::new(false),
                 fail_hello: std::sync::atomic::AtomicBool::new(false),
                 fail_thermal: std::sync::atomic::AtomicBool::new(false),
+                panic_at: std::sync::Mutex::new(None),
             }
         }
 
@@ -1216,6 +1228,28 @@ pub(crate) mod tests {
 
         fn record(&self, op: String) {
             self.ops.lock().unwrap().push(op);
+        }
+
+        /// Script `method` to panic with the payload a poisoned shared
+        /// mutex produces (the real `PoisonError` unwrap message).
+        pub fn panic_at(&self, method: &str) {
+            let payload =
+                "called `Result::unwrap()` on an `Err` value: PoisonError { .. }".to_string();
+            *self.panic_at.lock().unwrap() = Some((method.to_string(), payload));
+        }
+
+        /// Script `method` to panic with an ordinary, non-poison payload.
+        pub fn panic_at_plain(&self, method: &str) {
+            *self.panic_at.lock().unwrap() =
+                Some((method.to_string(), "regular driver bug".to_string()));
+        }
+
+        fn panic_if(&self, method: &str) {
+            if let Some((at, payload)) = self.panic_at.lock().unwrap().as_ref()
+                && at == method
+            {
+                panic!("{payload}");
+            }
         }
 
         fn fail_write(&self) -> Option<String> {
@@ -1243,6 +1277,7 @@ pub(crate) mod tests {
     impl EcHw for MockEc {
         fn thermal(&self) -> Result<ThermalData, String> {
             self.record("thermal".to_string());
+            self.panic_if("thermal");
             if self.fail_thermal.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("mock thermal failure".to_string());
             }
@@ -1284,6 +1319,7 @@ pub(crate) mod tests {
 
         fn autofanctrl(&self) -> Result<(), String> {
             self.record("autofanctrl".to_string());
+            self.panic_if("autofanctrl");
             self.fail_write().map_or(Ok(()), Err)
         }
 
@@ -1304,12 +1340,20 @@ pub(crate) mod tests {
 
         fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<(), String> {
             self.record(format!("charge_limit_set({min_pct},{max_pct})"));
+            self.panic_if("charge_limit_set");
             self.fail_write().map_or(Ok(()), Err)
         }
 
         fn charge_limit_restore(&self) -> Result<(), String> {
             self.record("charge_limit_restore".to_string());
+            self.panic_if("charge_limit_restore");
             self.fail_write().map_or(Ok(()), Err)
+        }
+
+        fn charge_limit_get(&self) -> Result<(u8, u8), String> {
+            self.record("charge_limit_get".to_string());
+            self.panic_if("charge_limit_get");
+            Ok((0, 100))
         }
 
         fn pd_ports(&self) -> SmallVec<[UsbCPort; 4]> {
