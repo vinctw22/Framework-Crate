@@ -1408,4 +1408,413 @@ mod tests {
                 .contains(&"charge_limit_set(0,25)".to_string())
         );
     }
+
+    // ---- F4 wording anchors: core trace lines <-> handover_status::classify_trace_line ----
+    //
+    // classify_trace_line derives the banner category from the core's fixed
+    // failure wordings. A core edit drifting one character of a failure line
+    // degrades the banner silently (the tracker's exit-code floor absorbs the
+    // miss and no CI signal fires), so every failure branch is mirrored here
+    // through the fake `EcHw` executor: the full line capture of each run must
+    // match exactly one expectation per line AND classify to its pinned
+    // category (success shapes pin `None` as negative anchors). Added or
+    // removed lines on a mirrored run are drift too. Wording the seam cannot
+    // reach (connect failure / timeout / worker death) falls back to the
+    // static source anchor at the end of this section.
+
+    /// One expected trace line of a mirror run: how the core emits it
+    /// (prefix plus optional suffix, tolerant of in-line interpolation like
+    /// the embedded `--config` path) and the category
+    /// `classify_trace_line` must assign to it.
+    struct MirrorLine {
+        prefix: &'static str,
+        suffix: Option<&'static str>,
+        category: Option<HandoverOutcome>,
+    }
+
+    fn mirror(prefix: &'static str, category: Option<HandoverOutcome>) -> MirrorLine {
+        MirrorLine {
+            prefix,
+            suffix: None,
+            category,
+        }
+    }
+
+    fn mirror_interpolated(
+        prefix: &'static str,
+        suffix: &'static str,
+        category: Option<HandoverOutcome>,
+    ) -> MirrorLine {
+        MirrorLine {
+            prefix,
+            suffix: Some(suffix),
+            category,
+        }
+    }
+
+    /// Exact-set mirror assertion: capture count equals expectation count;
+    /// every line matches exactly one expectation (no ambiguous matcher, no
+    /// duplicate emission); every expectation is claimed; and every matched
+    /// pair classifies to the pinned category. Wording drift, an added
+    /// unclassified failure line, a removed line, and a success line that
+    /// newly misclassifies all turn this red.
+    fn assert_mirror_lines(expected: &[MirrorLine], lines: &[String]) {
+        let joined = lines.join("\n");
+        assert_eq!(
+            lines.len(),
+            expected.len(),
+            "core emitted a different line set than mirrored:\n{joined}"
+        );
+        let mut claimed = vec![false; expected.len()];
+        for line in lines {
+            let mut hits = expected.iter().enumerate().filter(|(_, e)| {
+                line.starts_with(e.prefix) && e.suffix.as_ref().is_none_or(|s| line.ends_with(s))
+            });
+            let (idx, exp) = hits.next().unwrap_or_else(|| {
+                panic!("captured line matches no mirror expectation: {line}\nfull run:\n{joined}")
+            });
+            assert!(
+                hits.next().is_none(),
+                "two mirror expectations match {line}: give them distinguishable prefixes"
+            );
+            assert!(
+                !claimed[idx],
+                "core emitted the {} line twice: {line}",
+                exp.prefix
+            );
+            claimed[idx] = true;
+            let got = crate::handover_status::classify_trace_line(line).map(|(o, _)| o);
+            assert_eq!(got, exp.category, "classification drift for: {line}");
+        }
+        for (idx, hit) in claimed.iter().enumerate() {
+            assert!(hit, "mirrored line never emitted: {}", expected[idx].prefix);
+        }
+    }
+
+    /// Negative anchor over the seam: a fully verified clean run must not
+    /// classify a single line (a false positive would raise a failure banner
+    /// for a run that applied everything).
+    #[test]
+    fn mirror_success_run_classifies_no_failure_line() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.script_charge_limit_verified();
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, None, ChargeLimitArg::Value(80), &lines);
+        assert_eq!(rc, OK);
+        assert_mirror_lines(
+            &[
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+                mirror("handover: charge limit 80% applied", None),
+            ],
+            &lines.lock().unwrap(),
+        );
+    }
+
+    /// Read-back unconfirmed: the `written, EC did not confirm` line maps to
+    /// ReadbackMismatch and the exit code stays OK. The second run forces the
+    /// arm order: an Unverified reason embedding the write arm's `% failed: `
+    /// wording must still read as ReadbackMismatch (the reason text is
+    /// EC-side content, so the core can legitimately emit it).
+    #[test]
+    fn mirror_unconfirmed_write_classifies_readback_mismatch() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, None, ChargeLimitArg::Value(80), &lines);
+        assert_eq!(rc, OK, "the write landed; only the confirmation is missing");
+        assert_mirror_lines(
+            &[
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: charge limit 80% written, EC did not confirm: ",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
+            ],
+            &lines.lock().unwrap(),
+        );
+
+        let adversarial = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        adversarial.script_charge_limit_outcome(ChargeLimitSetOutcome::Unverified(
+            "read-back reports charge limit 90% failed: stale ioctl".to_string(),
+        ));
+        let lines2 = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&adversarial, None, ChargeLimitArg::Value(80), &lines2);
+        assert_eq!(rc, OK);
+        assert_mirror_lines(
+            &[
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: charge limit 80% written, EC did not confirm: ",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
+            ],
+            &lines2.lock().unwrap(),
+        );
+    }
+
+    /// Per-command failure (rc != 0), autofanctrl arm: WriteFailed, run
+    /// honestly EC_PARTIAL. The charge-limit line still lands Unverified in
+    /// the same run and must keep its own category.
+    #[test]
+    fn mirror_autofanctrl_failure_classifies_write_failed() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.fail_writes
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, None, ChargeLimitArg::Value(80), &lines);
+        assert_eq!(rc, EC_PARTIAL);
+        assert_mirror_lines(
+            &[
+                mirror(
+                    "handover: autofanctrl failed: ",
+                    Some(HandoverOutcome::WriteFailed),
+                ),
+                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: charge limit 80% written, EC did not confirm: ",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
+            ],
+            &lines.lock().unwrap(),
+        );
+    }
+
+    /// Fan read-back failure: ReadbackMismatch (no confirmation returned);
+    /// the exit code deliberately stays OK, which is exactly why the trace
+    /// wording is the only signal here — and why this line is anchored.
+    #[test]
+    fn mirror_fan_readback_failure_classifies_readback_mismatch() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.fail_thermal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, None, ChargeLimitArg::Value(80), &lines);
+        assert_eq!(
+            rc, OK,
+            "a missing read-back alone must not move the exit code"
+        );
+        assert_mirror_lines(
+            &[
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror(
+                    "handover: fan readback failed: ",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
+                mirror(
+                    "handover: charge limit 80% written, EC did not confirm: ",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
+            ],
+            &lines.lock().unwrap(),
+        );
+    }
+
+    /// Per-command failure (rc != 0), charge-limit arm: the
+    /// `charge limit {pct}% failed:` wording maps to WriteFailed. `fail_writes`
+    /// drains per failed call, so the run fails autofanctrl as well (its line
+    /// and category are mirrored here too, in emission order).
+    #[test]
+    fn mirror_charge_limit_failure_classifies_write_failed() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.fail_writes
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, None, ChargeLimitArg::Value(80), &lines);
+        assert_eq!(rc, EC_PARTIAL);
+        assert_mirror_lines(
+            &[
+                mirror(
+                    "handover: autofanctrl failed: ",
+                    Some(HandoverOutcome::WriteFailed),
+                ),
+                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: charge limit 80% failed: ",
+                    Some(HandoverOutcome::WriteFailed),
+                ),
+            ],
+            &lines.lock().unwrap(),
+        );
+    }
+
+    /// Rejected argument: the refusing line maps to ChargeLimitSkipped while
+    /// the fan-handover lines of the same run stay unclassified.
+    #[test]
+    fn mirror_malformed_arg_classifies_charge_limit_skipped() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, None, ChargeLimitArg::Malformed, &lines);
+        assert_eq!(rc, EC_PARTIAL, "a refused write must never exit OK");
+        assert_mirror_lines(
+            &[
+                mirror(
+                    "handover: malformed --charge-limit",
+                    Some(HandoverOutcome::ChargeLimitSkipped),
+                ),
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+            ],
+            &lines.lock().unwrap(),
+        );
+    }
+
+    /// Config missing/corrupt: the miss emits exactly the interpolated-path
+    /// line — `load_from` legitimately falls back to `Config::default()` for
+    /// an absent file, so no load-failure line may accompany it (that
+    /// absence is anchored too). A corrupt file is the only ConfigInvalid
+    /// source. The path interpolation is matched prefix+suffix so the line
+    /// shape, including its `; charge limit untouched` tail, is anchored.
+    #[test]
+    fn mirror_config_branches_classify_config_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent-config.toml");
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, Some(&missing), ChargeLimitArg::Absent, &lines);
+        assert_eq!(
+            rc, OK,
+            "the fan handover landed; only the limit is untouched"
+        );
+        assert_mirror_lines(
+            &[
+                mirror_interpolated(
+                    "handover: config file not found (",
+                    "); charge limit untouched",
+                    Some(HandoverOutcome::ConfigMissing),
+                ),
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+            ],
+            &lines.lock().unwrap(),
+        );
+
+        let corrupt = write_config(dir.path(), "SENTINEL_F4_UNPARSEABLE = [\n");
+        let mock2 = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines2 = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock2, Some(&corrupt), ChargeLimitArg::Absent, &lines2);
+        assert_eq!(rc, OK);
+        assert_mirror_lines(
+            &[
+                mirror(
+                    "handover: config load failed; charge limit untouched",
+                    Some(HandoverOutcome::ConfigInvalid),
+                ),
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+            ],
+            &lines2.lock().unwrap(),
+        );
+    }
+
+    /// Panic quarantine: the panic report line maps to Crash; the step
+    /// bookkeeping line beside it must stay `None` (its `[...]` lists shift
+    /// between the early and late panic, and both shapes are anchored).
+    #[test]
+    fn mirror_panic_quarantine_classifies_crash() {
+        let early = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        early.panic_at("autofanctrl");
+        let lines_e = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&early, Some(80), &lines_e);
+        assert_eq!(rc, EC_UNAVAILABLE);
+        assert_mirror_lines(
+            &[
+                mirror(
+                    "handover: EC sequence panicked during autofanctrl: ",
+                    Some(HandoverOutcome::Crash),
+                ),
+                mirror(
+                    "handover: steps completed before the panic: []; not reached: [fan readback, charge limit]",
+                    None,
+                ),
+            ],
+            &lines_e.lock().unwrap(),
+        );
+
+        let late = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        late.panic_at_plain("charge_limit_set");
+        let lines_l = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&late, Some(80), &lines_l);
+        assert_eq!(rc, EC_PARTIAL);
+        assert_mirror_lines(
+            &[
+                mirror("handover: autofanctrl ok (fan back to firmware)", None),
+                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: EC sequence panicked during charge limit: ",
+                    Some(HandoverOutcome::Crash),
+                ),
+                mirror(
+                    "handover: steps completed before the panic: [autofanctrl, fan readback]; not reached: []",
+                    None,
+                ),
+            ],
+            &lines_l.lock().unwrap(),
+        );
+    }
+
+    /// Timing fallback for the branches the `EcHw` seam cannot reach at unit
+    /// level (they run in `run()`/`run_ec_phase`, around the seam): read this
+    /// module's own source (production half only) and pin (a) every fixed
+    /// wording `classify_trace_line` consumes is still emitted, and (b) the
+    /// three lines whose category `record_status` assigns directly — connect
+    /// failure, timeout, worker death — keep their wording and their pairing
+    /// with the outcome they carry. Unlike the mirrors above this reads text,
+    /// not a live run, precisely so the seam-less branches cannot drift into
+    /// a silent banner downgrade either.
+    #[test]
+    fn core_source_still_emits_every_classifier_dependent_wording() {
+        let src = include_str!("handover.rs");
+        let (production, _) = src
+            .split_once("#[cfg(test)]")
+            .expect("this module must have a tests mod to slice at");
+        // Every fixed string classify_trace_line matches on: its three arms
+        // against the charge-limit line family plus the six plain prefixes.
+        for wording in [
+            "handover: charge limit ",
+            "% written, EC did not confirm: ",
+            "% failed: ",
+            "handover: autofanctrl failed:",
+            "handover: fan readback failed:",
+            "handover: config file not found (",
+            "handover: config load failed",
+            "handover: malformed --charge-limit",
+            "handover: EC sequence panicked during ",
+        ] {
+            assert!(
+                production.contains(wording),
+                "classify_trace_line depends on {wording:?}; the core no longer emits it verbatim"
+            );
+        }
+        // The three direct categories the parent/wrapper assigns on the spot
+        // instead of through the classifier: pin each trace line's wording
+        // and its record_status outcome pairing on the same branch.
+        for (wording, outcome) in [
+            (
+                "handover: EC connect failed: ",
+                "HandoverOutcome::EcInitFailed",
+            ),
+            ("handover: timed out after ", "HandoverOutcome::TimedOut"),
+            (
+                "handover: worker exited without a result",
+                "HandoverOutcome::Crash",
+            ),
+        ] {
+            let at = production
+                .find(wording)
+                .unwrap_or_else(|| panic!("{wording:?} disappeared from the core"));
+            let tail = &production[at..];
+            let call = tail
+                .find("record_status(")
+                .unwrap_or_else(|| panic!("{wording:?} no longer feeds a record_status call"));
+            let window = tail
+                .get(call..call + "record_status(".len() + 200)
+                .unwrap_or(&tail[call..]);
+            assert!(
+                window.contains(outcome),
+                "{wording:?} no longer pairs with {outcome}"
+            );
+        }
+    }
 }

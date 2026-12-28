@@ -1108,4 +1108,66 @@ mod tests {
             "2026-02-25 06:13:20 UTC"
         );
     }
+
+    // ---- F4 wording anchors, classifier side ----
+
+    /// The `written, EC did not confirm` arm must be evaluated before the
+    /// `% failed` arm so an Unverified reason that embeds the write arm's
+    /// wording cannot degrade into a WriteFailed banner. The probe below is
+    /// the one that actually bites: the reason embeds `% failed: ` verbatim,
+    /// so a reordered classifier returns WriteFailed here.
+    #[test]
+    fn classify_readback_arm_precedes_write_arm_end_to_end() {
+        let line = "handover: charge limit 80% written, EC did not confirm: read-back reports charge limit 90% failed: stale ioctl";
+        let (outcome, _detail) = classify_trace_line(line).expect("unverified line must classify");
+        assert_eq!(outcome, HandoverOutcome::ReadbackMismatch, "{line}");
+    }
+
+    /// Source anchor on the classifier's own source (production half): the
+    /// two arm literals must exist and the written arm's `contains` must
+    /// precede the failed arm's, so swapping the arm order — even with the
+    /// unit tests adjusted to match — turns this red. Searched with the
+    /// surrounding quote bytes so the doc-comment mention of both patterns
+    /// (which lists them in the opposite order, with `…` continuations)
+    /// can never satisfy the anchors.
+    #[test]
+    fn classifier_source_orders_readback_arm_before_write_arm() {
+        let src = include_str!("handover_status.rs");
+        let (production, _) = src
+            .split_once("#[cfg(test)]")
+            .expect("this module must have a tests mod to slice at");
+        let readback = production
+            .find("\"% written, EC did not confirm: \"")
+            .expect("the read-back arm literal disappeared from classify_trace_line");
+        let write = production
+            .find("\"% failed: \"")
+            .expect("the write-failure arm literal disappeared from classify_trace_line");
+        assert!(
+            readback < write,
+            "the written arm must be checked before the failed arm \
+             (an Unverified reason containing the write arm's wording would misclassify)"
+        );
+    }
+
+    /// Asymmetry declaration and reverse self-check: the F4 anchors pin one
+    /// direction only — every failure line the core emits must classify. The
+    /// converse (every classifier arm backing a currently emitted core line)
+    /// is deliberately NOT pinned: a stale arm degrades to dead code, never
+    /// to a silent banner, so the classifier may legitimately be a strict
+    /// superset. A ghost line the core no longer emits therefore keeps
+    /// classifying.
+    #[test]
+    fn ghost_wording_still_classifies_because_anchoring_is_one_way() {
+        let ghost = "handover: autofanctrl failed: retired wording 0xF40517";
+        let (outcome, _detail) =
+            classify_trace_line(ghost).expect("a stale arm must stay a superset, not a miss");
+        assert_eq!(outcome, HandoverOutcome::WriteFailed, "{ghost}");
+        // The ghost marker exists nowhere in the core source: this really is
+        // a superset case, not an unmirrored live line.
+        let core_src = include_str!("handover.rs");
+        assert!(
+            !core_src.contains("0xF40517"),
+            "the ghost marker leaked into the core source; revisit the one-way note"
+        );
+    }
 }
