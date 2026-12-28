@@ -170,13 +170,38 @@ impl CpuPowerState {
         });
         // If we still lack the original BIOS snapshot and now have live data,
         // capture it — on first ever run this persists the true factory values
-        // so Reset stays correct after the user has modified them.
+        // so Reset stays correct after the user has modified them. The
+        // capture self-gates on the serialization mutex (see
+        // `init_bios_defaults`): while a locked writer is in flight this
+        // round skips it and a later refresh retries.
         if is_available && self.bios_defaults().is_none() {
             self.init_bios_defaults();
         }
     }
 
     /// Captures BIOS defaults; persists on first run for Reset.
+    ///
+    /// The live half — reading the current values and writing them out as
+    /// the factory snapshot — runs only while the CPU power serialization
+    /// mutex (`util::cpu_power_mutex`) is held, acquired with a
+    /// non-blocking `try_lock`. Every locked MSR writer (UI Apply/Reset,
+    /// resume re-assert) holds that same mutex across its writes, so:
+    /// - acquiring it means no writer can be in flight for the whole
+    ///   read/validate/persist step, and none can start until the step
+    ///   ends; capturing the live values would otherwise be able to
+    ///   record a user profile, mid-write or freshly applied, as the fake
+    ///   factory target that Reset, the AC-to-battery fallback and the
+    ///   uninstaller all restore;
+    /// - failing to acquire it means this round gives up immediately.
+    ///
+    /// A blocking `lock()` must never be used here: callers such as the
+    /// resume re-assert path already hold this very mutex when they reach
+    /// the capture through `refresh()`, so a blocking lock would deadlock
+    /// against its own guard, while `try_lock` correctly fails for that
+    /// holder. The periodic refresh retries a deferred round.
+    ///
+    /// The in-memory and `bios_defaults.toml` load branches below never
+    /// take the mutex: they read no live values and persist nothing.
     pub fn init_bios_defaults(&self) {
         // Already in memory — nothing to do.
         if self.bios_defaults().is_some() {
@@ -216,6 +241,24 @@ impl CpuPowerState {
             // First run, or the user deleted the file to re-capture.
             PersistedBios::Missing => {}
         }
+        // Serialized capture region: from here to the end of this method
+        // the CPU power mutex is held, so no locked MSR writer (UI
+        // Apply/Reset, resume re-assert) can be mid-write while the live
+        // values are read and stored as the factory snapshot. Only
+        // `try_lock` is possible here — see the method docs. A failed
+        // attempt means a writer is in flight; this round skips the
+        // capture and the next refresh retries it.
+        let Ok(_capture_guard) = crate::util::cpu_power_mutex().try_lock() else {
+            warn!("CPU power mutex busy; deferring BIOS defaults capture to a later refresh");
+            return;
+        };
+        // Read the live values only after acquiring the mutex. Locked
+        // writers drop their guard from inside the blocking closure that
+        // performed the writes (see the note in app/tray.rs
+        // `PowerResumed`), so holding the mutex now means the cached
+        // snapshot below cannot have been produced between two halves of
+        // one write sequence and no new write can start before the
+        // snapshot is stored.
         let info = self.snapshot();
         if !info.available {
             return;
@@ -679,4 +722,230 @@ mod tests {
     // well under a second, and a saturating_sub on a clock that has not reached
     // 2000ms yet yields 0, which trips the grace check instead. Covering this
     // needs an injected clock, which is more machinery than the guard is worth.
+
+    // --- BIOS defaults capture vs the CPU power serialization mutex -------
+
+    /// Points `FRAMEWORK_CONTROL_CONFIG_DIR` at a private temp dir for the
+    /// fixture's lifetime so captures read and write `bios_defaults.toml`
+    /// there instead of the real config directory.
+    struct ConfigDirFixture {
+        dir: tempfile::TempDir,
+        _env_guard: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ConfigDirFixture {
+        fn new() -> Self {
+            let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+            // SAFETY: `_env_guard` holds CONFIG_DIR_TEST_LOCK, serializing
+            // this against every other test mutating this key. std::env is
+            // internally locked on Windows, so the lock-free readers that
+            // exist cannot UB; they may observe this transient value (known
+            // test-isolation gap, same as the bios.rs fixtures).
+            unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
+            Self {
+                dir,
+                _env_guard,
+                prev,
+            }
+        }
+
+        fn bios_file(&self) -> std::path::PathBuf {
+            self.dir.path().join("bios_defaults.toml")
+        }
+    }
+
+    impl Drop for ConfigDirFixture {
+        fn drop(&mut self) {
+            // SAFETY: `_env_guard` still holds CONFIG_DIR_TEST_LOCK here, so
+            // the restore stays ordered against the other tests mutating
+            // this key.
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v),
+                    None => std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR"),
+                }
+            }
+        }
+    }
+
+    /// A live snapshot that passes every capture gate (validity, AC) so the
+    /// serialization mutex is the only thing that can defer the capture.
+    fn valid_live_info() -> CpuPowerInfo {
+        CpuPowerInfo {
+            available: true,
+            pl1_msr: 15.0,
+            pl1_msr_enabled: true,
+            pl1_msr_clamped: false,
+            pl1_time_s: 28.0,
+            pl2_msr: 28.0,
+            pl2_msr_enabled: true,
+            pl2_msr_clamped: false,
+            pl2_time_s: 8.0,
+            pl1_mmio: 15.0,
+            pl1_mmio_enabled: true,
+            pl1_mmio_clamped: false,
+            pl1_mmio_time_s: 28.0,
+            pl2_mmio: 28.0,
+            pl2_mmio_enabled: true,
+            pl2_mmio_clamped: false,
+            pl2_mmio_time_s: 8.0,
+            power_unit: 0.125,
+            time_unit: 0.001,
+            ..CpuPowerInfo::default()
+        }
+    }
+
+    /// Bounded rounds for the convergence assertions below. This process's
+    /// serialization mutex is shared with other tests in the same binary
+    /// (the stop-sync tests in app/tasks.rs lock it), so an unrelated
+    /// parallel holder can defer early capture rounds. The contract under
+    /// test is that deferral *converges*, not that the first round wins; a
+    /// capture that never lands (the real regression) exhausts the bound
+    /// and still fails.
+    const MAX_CONVERGENCE_ROUNDS: usize = 50;
+
+    /// Runs the capture on a plain worker thread (the production callers run
+    /// it on blocking workers, off any runtime) and fails the test if it does
+    /// not return within 5s. The gate under test must defer with `try_lock`;
+    /// a blocking acquisition would hang here while the mutex is held.
+    fn capture_promptly(state: &CpuPowerState) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let capture_state = state.clone();
+        std::thread::spawn(move || {
+            capture_state.init_bios_defaults();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("BIOS defaults capture blocked instead of returning immediately");
+    }
+
+    #[test]
+    fn capture_defers_without_blocking_while_mutex_held() {
+        let env = ConfigDirFixture::new();
+        publish_ac_snapshot(true);
+        let state = CpuPowerState::default();
+        *state.info.write() = Arc::new(valid_live_info());
+        // A locked writer (UI Apply/Reset, resume re-assert) is in flight.
+        let _guard = crate::util::cpu_power_mutex().blocking_lock();
+        capture_promptly(&state);
+        assert!(
+            state.bios_defaults().is_none(),
+            "a deferred round must not populate the in-memory factory snapshot"
+        );
+        assert!(
+            !env.bios_file().exists(),
+            "a deferred round must not write bios_defaults.toml"
+        );
+    }
+
+    #[test]
+    fn capture_converges_next_round_after_mutex_released() {
+        let env = ConfigDirFixture::new();
+        publish_ac_snapshot(true);
+        let state = CpuPowerState::default();
+        *state.info.write() = Arc::new(valid_live_info());
+        {
+            let _guard = crate::util::cpu_power_mutex().blocking_lock();
+            capture_promptly(&state);
+            assert!(
+                state.bios_defaults().is_none(),
+                "precondition: capture must defer while the mutex is held"
+            );
+        }
+        // A later refresh round must find the mutex free: the deferral must
+        // be self-healing, not a permanent skip. The bound (see
+        // MAX_CONVERGENCE_ROUNDS) absorbs unrelated parallel holders; a
+        // gate that never lets the capture through exhausts the rounds and
+        // the final expect keeps that regression red.
+        for _round in 0..MAX_CONVERGENCE_ROUNDS {
+            capture_promptly(&state);
+            if state.bios_defaults().is_some() {
+                break;
+            }
+            // Step aside for a parallel holder of the shared mutex.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let defaults = state
+            .bios_defaults()
+            .expect("capture must converge once the mutex is free");
+        assert_eq!(defaults.pl1_watts, 15.0);
+        assert_eq!(defaults.pl2_watts, 28.0);
+        assert!(defaults.captured_on_ac);
+        assert!(env.bios_file().exists(), "capture must persist the file");
+        match bios::load_persisted_bios_defaults() {
+            bios::PersistedBios::Loaded(loaded) => assert_eq!(loaded, defaults),
+            other => panic!("expected the persisted file to match memory, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_path_capture_succeeds_without_lock_holder() {
+        // Startup regression guard: the init closure runs `refresh();
+        // init_bios_defaults();` before any Apply/Reset/resume writer can
+        // hold the serialization mutex, so the try_lock gate must be a
+        // no-op there and the capture must land. The sync_enabled flag
+        // gates the keepalive re-assert, which does not take the mutex, so
+        // it has no bearing on the gate and is deliberately not set.
+        let env = ConfigDirFixture::new();
+        publish_ac_snapshot(true);
+        let state = CpuPowerState::default();
+        *state.info.write() = Arc::new(valid_live_info());
+        // Each round runs the capture on a plain thread, no runtime
+        // anywhere: mirrors the init closure's blocking worker and proves
+        // the gate needs no async context. Bounded rounds for the shared
+        // mutex (see MAX_CONVERGENCE_ROUNDS); a gate that wrongly rejects
+        // a free mutex forever exhausts the rounds and stays red.
+        for _round in 0..MAX_CONVERGENCE_ROUNDS {
+            let init_state = state.clone();
+            std::thread::spawn(move || init_state.init_bios_defaults())
+                .join()
+                .unwrap();
+            if state.bios_defaults().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            state.bios_defaults().is_some(),
+            "startup capture must converge while no production writer holds the mutex"
+        );
+        assert!(env.bios_file().exists());
+    }
+
+    #[test]
+    fn persisted_toml_loads_while_mutex_held_because_it_reads_no_live_values() {
+        let _env = ConfigDirFixture::new();
+        publish_ac_snapshot(true);
+        let seeded = BiosDefaults {
+            pl1_watts: 15.0,
+            pl1_enabled: true,
+            pl1_clamped: false,
+            pl1_time_s: 28.0,
+            pl2_watts: 28.0,
+            pl2_enabled: true,
+            pl2_clamped: false,
+            pl2_time_s: 8.0,
+            pl1_mmio_watts: 15.0,
+            pl1_mmio_enabled: true,
+            pl1_mmio_clamped: false,
+            pl1_mmio_time_s: 28.0,
+            pl2_mmio_watts: 28.0,
+            pl2_mmio_enabled: true,
+            pl2_mmio_clamped: false,
+            pl2_mmio_time_s: 8.0,
+            power_unit: 0.125,
+            time_unit: 0.001,
+            captured_on_ac: true,
+        };
+        bios::persist_bios_defaults(&seeded).unwrap();
+        // Live data unavailable: only the toml load branch can populate
+        // memory. It must still work while a writer holds the mutex.
+        let state = CpuPowerState::default();
+        let _guard = crate::util::cpu_power_mutex().blocking_lock();
+        capture_promptly(&state);
+        assert_eq!(state.bios_defaults().as_ref(), Some(&seeded));
+    }
 }
