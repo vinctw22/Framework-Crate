@@ -200,24 +200,51 @@ pub fn spawn(state: AppState) {
             ec,
             move |ec| {
                 let mut errors: Vec<String> = Vec::new();
+                // Notes are findings that are not call failures — kept out
+                // of `errors` so the "handover failed … fan may stay as-is"
+                // wording never overstates an accepted write.
+                let mut notes: Vec<String> = Vec::new();
                 if let Err(e) = ec.autofanctrl() {
                     errors.push(format!("autofanctrl: {e}"));
                 }
                 if let Some(limit) = limit {
                     let pct = if limit.enabled { limit.value } else { 100 };
-                    if let Err(e) = ec.charge_limit_set(0, pct) {
-                        errors.push(format!("charge_limit_set: {e}"));
+                    match ec.charge_limit_set(0, pct) {
+                        Ok(crate::cli::ec_wrapper::ChargeLimitSetOutcome::Verified) => {}
+                        Ok(crate::cli::ec_wrapper::ChargeLimitSetOutcome::Unverified(reason)) => {
+                            notes.push(format!(
+                                "session-end handover: charge limit {pct}% written, EC did not confirm: {reason}"
+                            ));
+                        }
+                        Err(e) => errors.push(format!("charge_limit_set: {e}")),
                     }
                 }
                 if errors.is_empty() {
-                    Ok(())
+                    Ok(notes)
                 } else {
+                    // Notes must not vanish behind the error return: an
+                    // autofanctrl failure and an unconfirmed charge-limit
+                    // apply in the same round still deserve their own
+                    // trace line, warned here before the caller renders
+                    // only the failure wording.
+                    for note in &notes {
+                        tracing::warn!("{note}");
+                    }
                     Err(errors.join("; "))
                 }
             },
         );
         let failure = match outcome {
-            Ok(Ok(())) => None,
+            Ok(Ok(notes)) => {
+                // Same double-write as the failure path below: at session
+                // end the tracing pipeline may already be tearing down, so
+                // the fallback log keeps the unconfirmed apply durable.
+                for note in notes {
+                    tracing::warn!("{note}");
+                    crate::fallback_log(&note);
+                }
+                None
+            }
             Ok(Err(e)) => Some(format!("EC calls failed: {e}")),
             Err(e) => Some(format!("dispatch failed: {e}")),
         };

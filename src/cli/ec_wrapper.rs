@@ -468,6 +468,21 @@ pub struct EcClient {
 pub type SharedEc =
     std::sync::Arc<parking_lot::RwLock<std::sync::Arc<Option<std::sync::Arc<dyn EcHw>>>>>;
 
+/// Post-write verdict of [`EcHw::charge_limit_set`]. The write command
+/// succeeding and the EC actually holding the requested limits are two
+/// separate questions, and the read-back cannot always answer the second
+/// one; callers must keep those states apart in logs and UI wording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChargeLimitSetOutcome {
+    /// The EC read back both written limits within tolerance.
+    Verified,
+    /// The write command landed but the EC could not confirm it. The
+    /// payload states why (read-back command failure, or a limit reported
+    /// differently from what was written) and must be surfaced honestly
+    /// instead of folded into a bare success.
+    Unverified(String),
+}
+
 /// Hardware behind the EC wrapper. Object-safe (`&self` only) so callers
 /// can hold `Arc<dyn EcHw>` and tests can substitute a scripted mock.
 /// Production impl is `EcClient` below; every method body lives in the
@@ -481,7 +496,10 @@ pub trait EcHw: Send + Sync {
     fn kblight_get(&self) -> Result<u32, String>;
     fn kblight_set(&self, percent: u32) -> Result<(), String>;
     fn fp_led_level_set(&self, level: &str) -> Result<(), String>;
-    fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<(), String>;
+    /// Writes the EC charge limits. An `Ok` only means the write command
+    /// was accepted; the [`ChargeLimitSetOutcome`] says whether the EC
+    /// read the values back.
+    fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<ChargeLimitSetOutcome, String>;
     /// Restores the EC/BIOS charge limit instead of applying an app value.
     fn charge_limit_restore(&self) -> Result<(), String>;
     /// Reads the EC charge limit (min, max) for cleanup diagnostics. Part
@@ -818,7 +836,7 @@ impl EcHw for EcClient {
             .map_err(|e| format!("Failed to set FP LED level: {:?}", e))
     }
 
-    fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<(), String> {
+    fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<ChargeLimitSetOutcome, String> {
         if min_pct > max_pct {
             return Err(format!(
                 "Invalid charge limit range: min ({}) > max ({})",
@@ -846,33 +864,11 @@ impl EcHw for EcClient {
         self.ec
             .set_charge_limit(min_pct, max_pct)
             .map_err(|e| format!("Failed to set charge limit: {:?}", e))?;
-        // framework_lib reports success for the EC command, but the EC can
-        // still ignore or clamp the value. Read it back like the keyboard
-        // backlight path, allowing a short update window and ±1 rounding.
-        // Keep the retry window small: this runs inside one EC dispatcher op,
-        // and the startup caller bounds the whole set+readback to 1.5s.
-        let mut last_readback = None;
-        for _ in 0..3 {
-            match self.ec.get_charge_limit() {
-                Ok((read_min, read_max)) => {
-                    if read_max.abs_diff(max_pct) <= 1 {
-                        return Ok(());
-                    }
-                    last_readback = Some((read_min, read_max));
-                }
-                Err(e) => {
-                    // Older firmware may not implement the read command.
-                    // The write itself succeeded, so do not fail the caller.
-                    tracing::debug!("Charge limit readback unavailable: {:?}", e);
-                    return Ok(());
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Err(format!(
-            "Charge limit write failed: wrote {}%, read back {:?}",
-            max_pct, last_readback
-        ))
+        verify_charge_limit_write(min_pct, max_pct, || {
+            self.ec
+                .get_charge_limit()
+                .map_err(|e| format!("get_charge_limit failed: {:?}", e))
+        })
     }
 
     fn charge_limit_restore(&self) -> Result<(), String> {
@@ -1030,6 +1026,67 @@ impl EcHw for EcClient {
             .map_err(|e| format!("privacy switches read failed: {:?}", e))?;
         Ok(PrivacySwitches { mic, camera })
     }
+}
+
+/// Read-back verification of a charge-limit write the EC driver already
+/// accepted, split out from `EcHw::charge_limit_set` so the verdict
+/// classification is testable without hardware.
+///
+/// framework_lib reports success for the EC command, but the EC can still
+/// ignore or clamp the values, so read them back like the keyboard
+/// backlight path (±1 rounding, three attempts with a short update window
+/// — all of it runs inside one EC dispatcher op, and the startup caller
+/// bounds the whole set+readback to 1.5s).
+///
+/// Verdicts:
+/// - both limits match within tolerance → [`ChargeLimitSetOutcome::Verified`];
+/// - the max limit still mismatches on the third read → `Err` (the write
+///   demonstrably did not land);
+/// - the read-back command fails for any reason →
+///   [`ChargeLimitSetOutcome::Unverified`], never a silent pass: older
+///   firmware may not implement the read command, but every other read
+///   failure (access denied, malformed data, a dead EC) looks identical
+///   here, so callers must show "written but unconfirmed" distinctly from
+///   "confirmed";
+/// - the max limit matches but the min limit does not →
+///   [`ChargeLimitSetOutcome::Unverified`], deliberately not `Err`: every
+///   in-repo caller writes min = 0 (disabled hysteresis window) and the
+///   firmware may legitimately enforce a different minimum, so failing the
+///   call here would regress charge-limit applies on machines that work
+///   today. The divergence is reported instead of being silently trusted
+///   or hard-failed.
+fn verify_charge_limit_write(
+    min_pct: u8,
+    max_pct: u8,
+    mut read_back: impl FnMut() -> Result<(u8, u8), String>,
+) -> Result<ChargeLimitSetOutcome, String> {
+    let mut last_readback = None;
+    for _ in 0..3 {
+        match read_back() {
+            Ok((read_min, read_max)) => {
+                if read_max.abs_diff(max_pct) <= 1 {
+                    if read_min.abs_diff(min_pct) <= 1 {
+                        return Ok(ChargeLimitSetOutcome::Verified);
+                    }
+                    // Min is only judged once the max matches: min and max
+                    // arrive in one read-back response, so a matching max
+                    // means the write has propagated and a diverging min is
+                    // EC policy, not update lag — retrying cannot converge
+                    // it, and hard-failing would regress the apply itself.
+                    return Ok(ChargeLimitSetOutcome::Unverified(format!(
+                        "min mismatch: wrote {min_pct}, read {read_min}"
+                    )));
+                }
+                last_readback = Some((read_min, read_max));
+            }
+            Err(e) => return Ok(ChargeLimitSetOutcome::Unverified(e)),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Err(format!(
+        "Charge limit write failed: wrote {}%, read back {:?}",
+        max_pct, last_readback
+    ))
 }
 
 #[cfg(test)]
@@ -1202,6 +1259,12 @@ pub(crate) mod tests {
         /// payload-independence of the exit codes. `None` — every
         /// pre-existing construction — disables this.
         pub panic_at: std::sync::Mutex<Option<(String, String)>>,
+        /// Scripted read-back verdict for a successful
+        /// `charge_limit_set`. `None` — every pre-existing construction —
+        /// reports `Unverified`: the fake has no EC to read back from, so
+        /// claiming `Verified` would repeat in the harness the exact lie
+        /// the outcome type exists to prevent.
+        pub charge_limit_outcome: std::sync::Mutex<Option<ChargeLimitSetOutcome>>,
     }
 
     impl MockEc {
@@ -1213,6 +1276,7 @@ pub(crate) mod tests {
                 fail_hello: std::sync::atomic::AtomicBool::new(false),
                 fail_thermal: std::sync::atomic::AtomicBool::new(false),
                 panic_at: std::sync::Mutex::new(None),
+                charge_limit_outcome: std::sync::Mutex::new(None),
             }
         }
 
@@ -1242,6 +1306,18 @@ pub(crate) mod tests {
         pub fn panic_at_plain(&self, method: &str) {
             *self.panic_at.lock().unwrap() =
                 Some((method.to_string(), "regular driver bug".to_string()));
+        }
+
+        /// Report a successful `charge_limit_set` as `Verified` (the
+        /// default is `Unverified`; see the field doc).
+        pub fn script_charge_limit_verified(&self) {
+            *self.charge_limit_outcome.lock().unwrap() = Some(ChargeLimitSetOutcome::Verified);
+        }
+
+        /// Script the exact outcome a successful `charge_limit_set`
+        /// reports, overriding the `Unverified` default.
+        pub fn script_charge_limit_outcome(&self, outcome: ChargeLimitSetOutcome) {
+            *self.charge_limit_outcome.lock().unwrap() = Some(outcome);
         }
 
         fn panic_if(&self, method: &str) {
@@ -1338,10 +1414,26 @@ pub(crate) mod tests {
             self.fail_write().map_or(Ok(()), Err)
         }
 
-        fn charge_limit_set(&self, min_pct: u8, max_pct: u8) -> Result<(), String> {
+        fn charge_limit_set(
+            &self,
+            min_pct: u8,
+            max_pct: u8,
+        ) -> Result<ChargeLimitSetOutcome, String> {
             self.record(format!("charge_limit_set({min_pct},{max_pct})"));
             self.panic_if("charge_limit_set");
-            self.fail_write().map_or(Ok(()), Err)
+            if let Some(e) = self.fail_write() {
+                return Err(e);
+            }
+            Ok(self
+                .charge_limit_outcome
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    ChargeLimitSetOutcome::Unverified(
+                        "mock: scripted fake has no EC to read back from".to_string(),
+                    )
+                }))
         }
 
         fn charge_limit_restore(&self) -> Result<(), String> {
@@ -1424,6 +1516,112 @@ pub(crate) mod tests {
         // Script exhausted: writes succeed again.
         assert!(ec.set_fan_duty(80, None).is_ok());
         assert_eq!(mock.ops.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn charge_limit_verify_read_back_error_reports_unverified() {
+        // A read failure must never masquerade as a verified write:
+        // "older firmware lacks the read command" and "the read broke for
+        // some other reason" are indistinguishable here, so the caller is
+        // handed the reason instead of an Ok that claims confirmation.
+        let out =
+            verify_charge_limit_write(0, 80, || Err("read command not supported".to_string()));
+        match out {
+            Ok(ChargeLimitSetOutcome::Unverified(reason)) => {
+                assert!(!reason.is_empty());
+                assert!(reason.contains("read command not supported"), "{reason}");
+            }
+            other => panic!("expected Unverified(reason), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn charge_limit_verify_matching_read_back_is_verified() {
+        assert_eq!(
+            verify_charge_limit_write(0, 80, || Ok((0, 80))),
+            Ok(ChargeLimitSetOutcome::Verified)
+        );
+        // Same ±1 rounding tolerance the max limit always had.
+        assert_eq!(
+            verify_charge_limit_write(0, 80, || Ok((1, 81))),
+            Ok(ChargeLimitSetOutcome::Verified)
+        );
+    }
+
+    #[test]
+    fn charge_limit_verify_max_mismatch_after_three_reads_is_an_error() {
+        // Regression pin for the retry budget: three reads that keep
+        // reporting a different max mean the write did not land.
+        let calls = std::cell::Cell::new(0u32);
+        let out = verify_charge_limit_write(0, 80, || {
+            calls.set(calls.get() + 1);
+            Ok((0, 60))
+        });
+        match out {
+            Err(msg) => assert!(msg.contains("Charge limit write failed"), "{msg}"),
+            other => panic!("expected Err after three mismatching reads, got {other:?}"),
+        }
+        assert_eq!(calls.get(), 3, "the retry budget is exactly three reads");
+    }
+
+    #[test]
+    fn charge_limit_verify_converges_on_the_third_read() {
+        // Regression pin for the async-update window: the first two reads
+        // may still show the old limits. While the max lags, a diverging
+        // min must not veto the retry — min is only judged once the max
+        // matches.
+        let calls = std::cell::Cell::new(0u32);
+        let out = verify_charge_limit_write(0, 80, || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n < 2 { Ok((50, 60)) } else { Ok((0, 80)) }
+        });
+        assert_eq!(out, Ok(ChargeLimitSetOutcome::Verified));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn charge_limit_verify_min_mismatch_is_unverified_not_hard_error() {
+        // Trade-off pin: the EC accepted the max but reports a min nobody
+        // wrote (every in-repo caller writes min = 0). Firmware may
+        // legitimately enforce its own minimum, so this must not fail the
+        // apply — the divergence is reported for logs/UI instead.
+        let out = verify_charge_limit_write(0, 80, || Ok((50, 80)));
+        match out {
+            Ok(ChargeLimitSetOutcome::Unverified(reason)) => {
+                assert!(reason.contains("min mismatch"), "{reason}");
+                assert!(reason.contains("wrote 0"), "{reason}");
+                assert!(reason.contains("read 50"), "{reason}");
+            }
+            other => panic!("expected Unverified(min mismatch), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mock_charge_limit_set_defaults_to_unverified() {
+        let mock = MockEc::new();
+        let ec: &dyn EcHw = &mock;
+        let out = ec.charge_limit_set(0, 80).unwrap();
+        assert!(matches!(
+            out,
+            ChargeLimitSetOutcome::Unverified(reason) if !reason.is_empty()
+        ));
+        // Recording format unchanged for the sequence-order tests.
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["charge_limit_set(0,80)".to_string()]
+        );
+    }
+
+    #[test]
+    fn mock_charge_limit_set_reports_scripted_verified() {
+        let mock = MockEc::new();
+        mock.script_charge_limit_verified();
+        let ec: &dyn EcHw = &mock;
+        assert_eq!(
+            ec.charge_limit_set(0, 80).unwrap(),
+            ChargeLimitSetOutcome::Verified
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
 use crate::cli::EcHw;
+use crate::cli::ec_wrapper::ChargeLimitSetOutcome;
 
 /// Exit codes: 0 = done or deliberately skipped, 1 = cannot talk to the EC,
 /// 2 = EC connected but a command failed.
@@ -552,6 +553,11 @@ fn run_ec_phase(config_path: Option<&Path>, charge_limit: Option<u8>, trace: &Tr
 /// `ec_guard`, message-only) is logged; the log also names the panicking
 /// step plus completed/not-reached steps. Control flow keys off the step
 /// bookkeeping, never off the text.
+///
+/// `completed` means the step's command was accepted by the EC — not that
+/// its effect was verified (the charge-limit step also counts as completed
+/// on an `Unverified` read-back verdict); readers must not consume it as
+/// confirmation.
 fn run_ec_commands(ec: &dyn EcHw, limit: Option<u8>, log: &mut dyn FnMut(&str)) -> i32 {
     const STEPS: [&str; 3] = ["autofanctrl", "fan readback", "charge limit"];
     let mut completed: Vec<&'static str> = Vec::new();
@@ -592,9 +598,18 @@ fn run_ec_commands(ec: &dyn EcHw, limit: Option<u8>, log: &mut dyn FnMut(&str)) 
         if let Some(pct) = limit {
             step_idx = 2;
             match ec.charge_limit_set(0, pct) {
-                Ok(()) => {
+                Ok(ChargeLimitSetOutcome::Verified) => {
                     completed.push(STEPS[2]);
                     log(&format!("handover: charge limit {pct}% applied"));
+                }
+                Ok(ChargeLimitSetOutcome::Unverified(reason)) => {
+                    // The write command landed; only the confirmation is
+                    // missing, so the exit code must not change — but the
+                    // trace must not claim "applied" either.
+                    completed.push(STEPS[2]);
+                    log(&format!(
+                        "handover: charge limit {pct}% written, EC did not confirm: {reason}"
+                    ));
                 }
                 Err(e) => {
                     log(&format!("handover: charge limit {pct}% failed: {e}"));
@@ -879,6 +894,8 @@ mod tests {
 
     /// No panic, no error: the sequence still returns OK and applies in
     /// order (guard against the quarantine changing normal semantics).
+    /// With the scripted mock's default `Unverified` verdict (no EC to
+    /// read back from), the trace must stay honest and the exit code OK.
     #[test]
     fn clean_sequence_keeps_ok_and_fifo_order() {
         let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
@@ -893,6 +910,48 @@ mod tests {
                 "charge_limit_set(0,80)".to_string()
             ]
         );
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("charge limit 80% written, EC did not confirm:"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("charge limit 80% applied"),
+            "an unconfirmed write must not be logged as applied: {joined}"
+        );
+    }
+
+    /// An `Unverified` charge-limit verdict keeps the run's exit code at
+    /// OK (the write itself landed) while the trace names the reason, and
+    /// the step still counts as completed for panic attribution.
+    #[test]
+    fn unverified_charge_step_logs_reason_and_keeps_rc() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.script_charge_limit_outcome(ChargeLimitSetOutcome::Unverified(
+            "read command not supported".to_string(),
+        ));
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&mock, Some(80), &lines);
+        assert_eq!(rc, OK, "the write landed; only confirmation is missing");
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(
+            joined.contains(
+                "handover: charge limit 80% written, EC did not confirm: read command not supported"
+            ),
+            "{joined}"
+        );
+        assert!(!joined.contains("charge limit 80% applied"), "{joined}");
+    }
+
+    /// A `Verified` verdict keeps logging the applied wording (guard
+    /// against the honest-logging change swallowing real successes).
+    #[test]
+    fn verified_charge_step_still_logs_applied() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        mock.script_charge_limit_verified();
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_cmds_with_panic(&mock, Some(80), &lines);
+        assert_eq!(rc, OK);
         let joined = lines.lock().unwrap().join("\n");
         assert!(joined.contains("charge limit 80% applied"), "{joined}");
     }

@@ -43,8 +43,12 @@ pub(crate) fn run_ec_task_quit(
 pub(crate) fn apply_quit_charge_limit(ec: &dyn cli::EcHw, limit: &Option<types::SettingU8>) {
     if let Some(limit) = limit {
         let pct = if limit.enabled { limit.value } else { 100 };
-        if let Err(e) = ec.charge_limit_set(0, pct) {
-            warn!("Failed to set charge limit on quit: {}", e);
+        match ec.charge_limit_set(0, pct) {
+            Ok(cli::ec_wrapper::ChargeLimitSetOutcome::Verified) => {}
+            Ok(cli::ec_wrapper::ChargeLimitSetOutcome::Unverified(reason)) => {
+                warn!("Charge limit {pct}% written on quit, EC did not confirm: {reason}");
+            }
+            Err(e) => warn!("Failed to set charge limit on quit: {}", e),
         }
     }
 }

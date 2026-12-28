@@ -700,19 +700,30 @@ impl App {
                             if let Some(ref limit) = cfg.battery.charge_limit_max_pct {
                                 let pct = if limit.enabled { limit.value } else { 100 };
                                 let ec_clone = Arc::clone(&arc_ec);
-                                let res: Result<(), String> = match crate::ec_serial::exec(
-                                    "init-charge-limit",
-                                    crate::util::EC_IO_TIMEOUT,
-                                    ec_clone,
-                                    move |ec| ec.charge_limit_set(0, pct),
-                                )
-                                .await
-                                {
-                                    Ok(r) => r,
-                                    Err(e) => Err(e.to_string()),
-                                };
-                                if let Err(e) = res {
-                                    warn!("Failed to apply saved charge limit: {e}");
+                                let res: Result<cli::ec_wrapper::ChargeLimitSetOutcome, String> =
+                                    match crate::ec_serial::exec(
+                                        "init-charge-limit",
+                                        crate::util::EC_IO_TIMEOUT,
+                                        ec_clone,
+                                        move |ec| ec.charge_limit_set(0, pct),
+                                    )
+                                    .await
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => Err(e.to_string()),
+                                    };
+                                match res {
+                                    Ok(cli::ec_wrapper::ChargeLimitSetOutcome::Verified) => {}
+                                    Ok(cli::ec_wrapper::ChargeLimitSetOutcome::Unverified(
+                                        reason,
+                                    )) => {
+                                        warn!(
+                                            "Saved charge limit {pct}% written, EC did not confirm: {reason}"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!("Failed to apply saved charge limit: {e}");
+                                    }
                                 }
                             }
                         }

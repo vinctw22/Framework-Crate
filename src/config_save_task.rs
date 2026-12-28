@@ -51,20 +51,31 @@ async fn apply_battery_settings(cfg: &Config, state: &AppState) -> bool {
         let pct = if limit.enabled { limit.value } else { 100 };
         let ec_clone = Arc::clone(ec);
         // min_pct=0: EC ignores software minimum; hardware enforces ~25%.
-        let res: Result<(), String> = match crate::ec_serial::exec(
-            "charge-limit-apply",
-            CONFIG_SAVE_TIMEOUT,
-            ec_clone,
-            move |ec| ec.charge_limit_set(0, pct),
-        )
-        .await
-        {
-            Ok(inner) => inner,
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = res {
-            warn!("Failed to set charge limit: {e}");
-            return false;
+        let res: Result<crate::cli::ec_wrapper::ChargeLimitSetOutcome, String> =
+            match crate::ec_serial::exec(
+                "charge-limit-apply",
+                CONFIG_SAVE_TIMEOUT,
+                ec_clone,
+                move |ec| ec.charge_limit_set(0, pct),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(e) => Err(e.to_string()),
+            };
+        match res {
+            Ok(crate::cli::ec_wrapper::ChargeLimitSetOutcome::Verified) => {}
+            Ok(crate::cli::ec_wrapper::ChargeLimitSetOutcome::Unverified(reason)) => {
+                // The write landed; only the EC confirmation is missing.
+                // Keep the setting applied (retrying cannot give firmware
+                // a read command it lacks) but record that it went
+                // unconfirmed instead of logging a silent success.
+                warn!("Charge limit {pct}% written, EC did not confirm: {reason}");
+            }
+            Err(e) => {
+                warn!("Failed to set charge limit: {e}");
+                return false;
+            }
         }
     }
     true
