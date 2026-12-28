@@ -238,7 +238,10 @@ impl App {
 
         // Keep-alive profiles: when the About toggle is on, apply the saved
         // profile for the current source on startup and whenever AC↔battery
-        // changes. Runs after tray upkeep for the same reason as the reset.
+        // changes, but only once the BIOS defaults snapshot exists (the
+        // wait for it lives in `maybe_auto_apply_profile` so a pre-capture
+        // write can never poison the factory snapshot). Runs after tray
+        // upkeep for the same reason as the reset.
         let mut profile_task = self.maybe_auto_apply_profile(now_ms);
         let mut amd_task = self.maybe_auto_apply_amd(now_ms);
 

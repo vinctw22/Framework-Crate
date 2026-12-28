@@ -828,6 +828,12 @@ const PROFILE_SKIPPED_STALE_INTENT: &str = "profile apply superseded by a newer 
 /// Automatic profile retries before waiting for a manual Apply.
 const MAX_PROFILE_AUTO_RETRIES: u32 = 3;
 
+/// Logs the keep-alive wait for the BIOS factory snapshot once per process:
+/// the tick loop hits the suppression about once a second while it lasts and
+/// must not spam the log (same intent as the capture deferral log in
+/// `cpu_power`).
+static AUTO_APPLY_BIOS_WAIT_LOGGED: std::sync::Once = std::sync::Once::new();
+
 /// True when the live source differs from the one whose profile is active.
 fn profile_switch_due(active: Option<bool>, current: Option<bool>, busy: bool) -> bool {
     current.is_some() && active != current && !busy
@@ -1056,11 +1062,31 @@ impl App {
     /// Applies the saved profile for the current power source when the
     /// keep-alive toggle is on and the source changed (or at startup). A
     /// source without a profile falls back to the existing BIOS reset path.
+    /// While the BIOS factory snapshot is missing everything is suppressed,
+    /// state changes included: applying a profile before the first capture
+    /// would make that capture record the user profile as the factory
+    /// defaults.
     pub(crate) fn maybe_auto_apply_profile(&mut self, now_ms: u64) -> Option<Task<Message>> {
         if !self.cpu_power_supported()
             || !self.state.cpu_power.snapshot().available
             || !self.keep_limits_enabled()
         {
+            return None;
+        }
+        // Wait for the BIOS factory snapshot before doing anything, even
+        // before deciding a source switch is due: an automatic write on this
+        // path would land in the live values the first capture reads back,
+        // persisting the user profile as the factory target for Reset, the
+        // AC-to-battery fallback and the uninstaller. Like the AC-to-battery
+        // reset wait, this retries naturally on later ticks; suppressing
+        // before every state change below keeps the post-capture startup
+        // apply behaving exactly as if auto-apply had just been enabled.
+        if self.state.cpu_power.bios_defaults().is_none() {
+            AUTO_APPLY_BIOS_WAIT_LOGGED.call_once(|| {
+                warn!(
+                    "Keep-alive auto-apply waiting for the BIOS defaults capture before applying profiles; see the capture's own log lines for why it is missing"
+                );
+            });
             return None;
         }
         let current = self.current_power_source();
@@ -1798,6 +1824,240 @@ mod tests {
             Err(AmdApplyError::Cancelled),
         ));
         assert!(!app.amd_apply_busy);
+    }
+
+    // --- Auto-apply suppression until the BIOS factory snapshot exists -------
+
+    /// Points `FRAMEWORK_CONTROL_CONFIG_DIR` at a private temp dir so a seeded
+    /// `bios_defaults.toml` never touches the shared test config directory;
+    /// mirrors the fixture used by the `cpu_power` capture tests.
+    struct BiosFileFixture {
+        dir: tempfile::TempDir,
+        _env_guard: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl BiosFileFixture {
+        fn new() -> Self {
+            let _env_guard = crate::config::CONFIG_DIR_TEST_LOCK.lock().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let prev = std::env::var_os("FRAMEWORK_CONTROL_CONFIG_DIR");
+            // SAFETY: `_env_guard` holds `CONFIG_DIR_TEST_LOCK`, serializing
+            // this against every other test mutating this key (same known
+            // isolation gap and rationale as the `cpu_power` fixture).
+            unsafe { std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", dir.path()) };
+            Self {
+                dir,
+                _env_guard,
+                prev,
+            }
+        }
+
+        /// Writes a factory snapshot the loader accepts and publishes it into
+        /// `app`'s memory through the file-load branch (no live values, no
+        /// serialization mutex involved).
+        fn seed_defaults(&self, app: &crate::App) {
+            let defaults = crate::cpu_power::BiosDefaults {
+                pl1_watts: 15.0,
+                pl1_enabled: true,
+                pl1_clamped: false,
+                pl1_time_s: 28.0,
+                pl2_watts: 28.0,
+                pl2_enabled: true,
+                pl2_clamped: false,
+                pl2_time_s: 8.0,
+                pl1_mmio_watts: 15.0,
+                pl1_mmio_enabled: true,
+                pl1_mmio_clamped: false,
+                pl1_mmio_time_s: 28.0,
+                pl2_mmio_watts: 28.0,
+                pl2_mmio_enabled: true,
+                pl2_mmio_clamped: false,
+                pl2_mmio_time_s: 8.0,
+                power_unit: 0.125,
+                time_unit: 0.001,
+                captured_on_ac: true,
+            };
+            let content = toml::to_string_pretty(&defaults).unwrap();
+            std::fs::write(self.dir.path().join("bios_defaults.toml"), content).unwrap();
+            app.state.cpu_power.init_bios_defaults();
+            assert!(
+                app.state.cpu_power.bios_defaults().is_some(),
+                "the seeded snapshot must load from the fixture file"
+            );
+        }
+    }
+
+    impl Drop for BiosFileFixture {
+        fn drop(&mut self) {
+            // SAFETY: `_env_guard` still holds `CONFIG_DIR_TEST_LOCK` here, so
+            // the restore stays ordered against the other mutating tests.
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("FRAMEWORK_CONTROL_CONFIG_DIR", v),
+                    None => std::env::remove_var("FRAMEWORK_CONTROL_CONFIG_DIR"),
+                }
+            }
+        }
+    }
+
+    fn pl_profile(pl1: f64, pl2: f64) -> crate::types::PowerProfile {
+        crate::types::PowerProfile {
+            pl1_watts: pl1,
+            pl1_enabled: true,
+            pl1_clamped: false,
+            pl1_time_s: 28.0,
+            pl2_watts: pl2,
+            pl2_enabled: true,
+            pl2_clamped: false,
+        }
+    }
+
+    /// Intel app with a live snapshot on AC, keep-alive on, no saved profiles
+    /// and no in-memory BIOS factory snapshot: the exact state in which an
+    /// automatic write could poison the first capture.
+    fn intel_app_awaiting_bios_defaults() -> crate::App {
+        let (app, _) = crate::App::new(false);
+        app.state.system.intel_cpu.store(true, Ordering::Release);
+        *app.state.cpu_power.info.write() = std::sync::Arc::new(CpuPowerInfo {
+            available: true,
+            pl1_msr: 15.0,
+            pl1_msr_enabled: true,
+            pl1_time_s: 28.0,
+            pl2_msr: 28.0,
+            pl2_msr_enabled: true,
+            pl2_time_s: 8.0,
+            max_time_s: Some(28.0),
+            power_unit: 0.125,
+            time_unit: 0.001,
+            ..Default::default()
+        });
+        crate::cpu_power::publish_ac_snapshot(true);
+        app.mutate_config(|cfg| {
+            cfg.cpu_power.keep_limits = true;
+            // Deterministic regardless of whatever the shared test config
+            // file may still hold.
+            cfg.cpu_power.ac = None;
+            cfg.cpu_power.battery = None;
+            cfg.cpu_power.ac_initial = None;
+            cfg.cpu_power.battery_initial = None;
+        });
+        assert!(app.state.cpu_power.bios_defaults().is_none());
+        app
+    }
+
+    #[test]
+    fn auto_apply_waits_for_bios_defaults_with_a_saved_profile() {
+        let mut app = intel_app_awaiting_bios_defaults();
+        app.store_profile(true, pl_profile(12.0, 15.0));
+        // Preconditions: a startup tick would fire the apply right now if
+        // the factory snapshot were the only thing missing.
+        assert!(super::profile_switch_due(
+            app.pl_active_source,
+            app.current_power_source(),
+            app.pl_profile_busy
+        ));
+        assert!(super::auto_retry_allowed(
+            app.pl_profile_retry_failures,
+            1_000,
+            app.pl_profile_retry_at_ms
+        ));
+
+        let intent_before = app.sync_intent.load(Ordering::Acquire);
+        let view_generation_before = app.state.lifecycle.view_generation.load(Ordering::Acquire);
+        let status_before = app.cpu_power_status.clone();
+        let error_before = app.cpu_power_error.clone();
+
+        assert!(app.maybe_auto_apply_profile(1_000).is_none());
+
+        // Zero state changes: once the snapshot lands, the startup apply must
+        // see untouched bookkeeping, exactly as if keep-alive had just been
+        // enabled on a machine that already had factory values.
+        assert_eq!(app.pl_active_source, None);
+        assert!(!app.pl_profile_busy);
+        assert_eq!(app.pl_profile_retry_at_ms, 0);
+        assert_eq!(app.pl_profile_retry_failures, 0);
+        assert!(!app.state.lifecycle.pl_reset_pending.load(Ordering::Acquire));
+        assert_eq!(
+            app.state.lifecycle.view_generation.load(Ordering::Acquire),
+            view_generation_before
+        );
+        assert_eq!(app.sync_intent.load(Ordering::Acquire), intent_before);
+        assert_eq!(app.cpu_power_status, status_before);
+        assert_eq!(app.cpu_power_error, error_before);
+    }
+
+    #[test]
+    fn auto_apply_waits_for_bios_defaults_before_the_no_profile_fallback() {
+        // No saved/captured profile for either source: the fallback branch
+        // is the reachable code path, and it must not run either — its
+        // `pl_active_source`, reset-flag and status writes would consume the
+        // startup switch before the snapshot exists.
+        let mut app = intel_app_awaiting_bios_defaults();
+        assert!(app.saved_profile(true).is_none() && app.saved_initial(true).is_none());
+        let status_before = app.cpu_power_status.clone();
+
+        assert!(app.maybe_auto_apply_profile(1_000).is_none());
+
+        assert_eq!(
+            app.pl_active_source, None,
+            "the fallback branch must not consume the startup switch"
+        );
+        assert!(!app.state.lifecycle.pl_reset_pending.load(Ordering::Acquire));
+        assert_eq!(app.cpu_power_status, status_before);
+    }
+
+    #[test]
+    fn auto_apply_applies_once_bios_defaults_exist() {
+        // Regression nail: with a factory snapshot present the behavior is
+        // unchanged — the startup tick still yields an apply task.
+        let mut app = intel_app_awaiting_bios_defaults();
+        app.store_profile(true, pl_profile(12.0, 15.0));
+        let env = BiosFileFixture::new();
+        env.seed_defaults(&app);
+
+        let task = app.maybe_auto_apply_profile(1_000);
+        assert!(
+            task.is_some(),
+            "a startup apply must fire once the factory snapshot exists"
+        );
+        assert!(app.pl_profile_busy);
+        // Dropping an unpolled task runs nothing (Task::perform is lazy); the
+        // harness has no runtime and no PawnIO either way.
+        drop(task);
+        drop(env);
+    }
+
+    #[test]
+    fn missing_bios_defaults_does_not_suppress_the_amd_auto_apply() {
+        // The factory-snapshot gate is scoped to the Intel MSR path: AMD
+        // auto-apply reads and writes the separate PM-table/SMU domain, so a
+        // missing `bios_defaults()` must leave it running unchanged.
+        let (mut app, _) = crate::App::new(false);
+        assert!(app.state.cpu_power.bios_defaults().is_none());
+        app.state.system.amd_cpu.store(true, Ordering::Release);
+        app.state
+            .cpu_power
+            .set_amd_info(crate::cpu_power::AmdPowerInfo {
+                available: true,
+                ..Default::default()
+            });
+        crate::cpu_power::publish_ac_snapshot(true);
+        app.mutate_config(|cfg| {
+            cfg.cpu_power.keep_limits = true;
+            cfg.cpu_power.amd_write_experimental = true;
+            *cfg.cpu_power.amd_profile_mut(true) = Some(crate::types::AmdPowerProfile::default());
+        });
+
+        let task = app.maybe_auto_apply_amd(1_000);
+        assert!(
+            task.is_some(),
+            "the Intel factory-snapshot gate must not suppress the AMD keep-alive path"
+        );
+        drop(task);
+        // The AMD path leaves the Intel keep-alive bookkeeping untouched.
+        assert_eq!(app.pl_active_source, None);
+        assert!(!app.pl_profile_busy);
     }
 }
 
