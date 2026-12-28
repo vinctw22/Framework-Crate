@@ -2,10 +2,16 @@
 //!
 //! Runs as SYSTEM ~30 s after sign-out (see `system_info::handover_task`).
 //! No UI, no single-instance mutex, no tracing: reconnect the EC, hand the
-//! fan back to firmware, re-apply the charge limit captured in the task
-//! arguments (or the config for a manual/legacy `--config` run), and append a
-//! trace to `%ProgramData%\framework-crate\handover.log` so the run is
-//! verifiable after the next sign-in.
+//! fan back to firmware, then handle the charge limit per the task argument
+//! intent: `--charge-limit <pct>` re-applies that value, `--no-charge-limit`
+//! deliberately skips the write, and an unusable or ambiguous
+//! `--charge-limit` argument refuses the write outright (exit 2) rather than
+//! degrading into a config read. Only a run carrying neither token — a
+//! manual/legacy bare or `--config <path>` invocation — reads the config
+//! file. The fan handover never depends on the argument outcome: thermal
+//! safety outranks a parameter-integrity error. A trace is appended to
+//! `%ProgramData%\framework-crate\handover.log` so the run is verifiable
+//! after the next sign-in.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,13 +39,56 @@ fn parse_config_arg(args: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Charge limit captured in the task action. The task no longer embeds a
-/// user-profile config path, so SYSTEM never reads a user-writable config.
-fn parse_charge_limit_arg(args: &[String]) -> Option<u8> {
-    args.iter()
-        .position(|a| a == "--charge-limit")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|value| value.parse().ok())
+/// What the task action says about the charge-limit write.
+///
+/// The four-way distinction is the point: with `Option<u8>` a corrupted
+/// `--charge-limit` token was indistinguishable from a run that deliberately
+/// carries no limit, and both degraded into the manual/legacy config read —
+/// making the SYSTEM process open a config file the argument set never
+/// asked for. Only [`ChargeLimitArg::Absent`] may reach the config now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargeLimitArg {
+    /// `--charge-limit <pct>` with a value that parses as `u8`.
+    Value(u8),
+    /// `--charge-limit` appeared but is unusable: dangling (no value), a
+    /// value outside `u8` (non-numeric or > 255), paired with a
+    /// simultaneous `--no-charge-limit` (contradictory intent), or present
+    /// in the never-emitted equals form (`--charge-limit=<v>` /
+    /// `--no-charge-limit=<v>`). Fail closed: refuse the write, never fall
+    /// back to the config.
+    Malformed,
+    /// `--no-charge-limit` without `--charge-limit`: deliberate opt-out.
+    /// Skip the write, no error, no config read.
+    ExplicitNone,
+    /// Neither token — nor any equals variant of either: bare `--handover`
+    /// or a manual/legacy `--handover --config <path>` run. These keep
+    /// reading the config.
+    Absent,
+}
+
+fn parse_charge_limit_arg(args: &[String]) -> ChargeLimitArg {
+    // The equals forms are never emitted (the task action only ever builds
+    // space-separated arguments) and are never consumed here, yet they read
+    // as charge-limit intent: count them as present-but-unusable instead of
+    // letting them slip through as if neither token had been given.
+    if args
+        .iter()
+        .any(|a| a.starts_with("--charge-limit=") || a.starts_with("--no-charge-limit="))
+    {
+        return ChargeLimitArg::Malformed;
+    }
+    let limit_at = args.iter().position(|a| a == "--charge-limit");
+    let explicit_none = args.iter().any(|a| a == "--no-charge-limit");
+    match (limit_at, explicit_none) {
+        (Some(i), false) => match args.get(i + 1).and_then(|v| v.parse::<u8>().ok()) {
+            Some(pct) => ChargeLimitArg::Value(pct),
+            None => ChargeLimitArg::Malformed,
+        },
+        (None, true) => ChargeLimitArg::ExplicitNone,
+        // Both tokens at once is ambiguous intent: fails closed.
+        (Some(_), true) => ChargeLimitArg::Malformed,
+        (None, false) => ChargeLimitArg::Absent,
+    }
 }
 
 /// `handover.log` lives under ProgramData: the handover runs as SYSTEM and
@@ -468,41 +517,97 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-fn run_ec_phase(config_path: Option<&Path>, charge_limit: Option<u8>, trace: &Trace) -> i32 {
-    let limit = if let Some(pct) = charge_limit {
-        Some(pct.clamp(
-            crate::style::CHARGE_LIMIT_MIN as u8,
-            crate::style::CHARGE_LIMIT_MAX as u8,
-        ))
-    } else {
-        // Legacy task or manual `--handover --config`: read the persisted
-        // value. New tasks pass `--charge-limit` so SYSTEM does not read a
-        // user-writable config at all.
-        if let Some(p) = config_path
-            && !p.exists()
-        {
-            trace.line(&format!(
-                "handover: config file not found ({}); charge limit untouched",
-                p.display()
-            ));
-        }
-        let config = match config_path {
-            Some(p) => crate::config::load_from(p),
-            None => crate::config::load(),
-        };
-        match config {
-            Ok(ref c) => c
-                .battery
+/// Resolves the `Absent` intent: the manual/legacy config read (a bare
+/// `--handover`, or `--handover --config <path>`). Returns the persisted
+/// limit and the trace lines to emit, in order.
+///
+/// The failure line stays at category level and never echoes the loader's
+/// error text: that text can quote the file's own contents (the TOML parser
+/// embeds the offending source line in its Display), and this trace is
+/// written by a SYSTEM process into a user-readable log, so forwarding the
+/// detail would turn the log into a content-peeking side channel for
+/// `--config` paths. The path itself is already on the start line.
+fn limit_from_config(config_path: Option<&Path>) -> (Option<u8>, Vec<String>) {
+    let mut lines = Vec::new();
+    if let Some(p) = config_path
+        && !p.exists()
+    {
+        lines.push(format!(
+            "handover: config file not found ({}); charge limit untouched",
+            p.display()
+        ));
+    }
+    let config = match config_path {
+        Some(p) => crate::config::load_from(p),
+        None => crate::config::load(),
+    };
+    match config {
+        Ok(c) => (
+            c.battery
                 .charge_limit_max_pct
                 .map(|l| if l.enabled { l.value } else { 100 }),
-            Err(ref e) => {
-                trace.line(&format!(
-                    "handover: config load failed ({e}); charge limit untouched"
-                ));
-                None
+            lines,
+        ),
+        Err(_) => {
+            lines.push("handover: config load failed; charge limit untouched".to_string());
+            (None, lines)
+        }
+    }
+}
+
+/// EC-facing decision core of a handover run, as an `EcHw` seam so the
+/// argument decision is testable without hardware: resolve the charge-limit
+/// intent, then run the fan handover sequence no matter how the resolution
+/// turned out.
+///
+/// A `Malformed` argument is an authoritative refusal: it never degrades
+/// into the config read, and the run never reports `OK` (exit 2), but it
+/// never aborts the fan handover either — a corrupt task parameter must not
+/// leave the fan pinned to the OS driver, so thermal safety outranks
+/// parameter integrity. A real EC failure keeps its own (more honest) exit
+/// code: the refusal only raises `OK`, it never overrides `EC_UNAVAILABLE`
+/// from a panic that left nothing applied.
+fn run_ec_phase_with(
+    ec: &dyn EcHw,
+    config_path: Option<&Path>,
+    charge_limit: ChargeLimitArg,
+    log: &mut dyn FnMut(&str),
+) -> i32 {
+    let mut refused = false;
+    let limit: Option<u8> = match charge_limit {
+        ChargeLimitArg::Value(pct) => Some(pct.clamp(
+            crate::style::CHARGE_LIMIT_MIN as u8,
+            crate::style::CHARGE_LIMIT_MAX as u8,
+        )),
+        ChargeLimitArg::ExplicitNone => None,
+        ChargeLimitArg::Malformed => {
+            refused = true;
+            log(
+                "handover: malformed --charge-limit argument; refusing the charge-limit write (no config fallback); fan handover continues",
+            );
+            None
+        }
+        ChargeLimitArg::Absent => {
+            // Manual/legacy run: read the persisted value. Registered tasks
+            // always pass `--charge-limit` or `--no-charge-limit`, so SYSTEM
+            // never reads a user-writable config.
+            let (limit, notes) = limit_from_config(config_path);
+            for note in &notes {
+                log(note);
             }
+            limit
         }
     };
+    let mut rc = run_ec_commands(ec, limit, log);
+    if refused && rc == OK {
+        // The refused write makes this an incomplete run even though every
+        // EC command that was reached landed.
+        rc = EC_PARTIAL;
+    }
+    rc
+}
+
+fn run_ec_phase(config_path: Option<&Path>, charge_limit: ChargeLimitArg, trace: &Trace) -> i32 {
     // Panic quarantine (EC dependency mutex poisoning): a poisoned EC
     // dependency mutex makes `EcClient::new()` panic, which used to unwind
     // this worker thread and leave the timeout parent with only "worker
@@ -528,7 +633,7 @@ fn run_ec_phase(config_path: Option<&Path>, charge_limit: Option<u8>, trace: &Tr
         trace.line(&format!("handover: {reason} before EC writes; skipping"));
         return OK;
     }
-    let rc = run_ec_commands(&ec, limit, &mut |line| trace.line(line));
+    let rc = run_ec_phase_with(&ec, config_path, charge_limit, &mut |line| trace.line(line));
     trace.line(&format!("handover: done rc={rc}"));
     rc
 }
@@ -672,14 +777,112 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(parse_charge_limit_arg(&args), Some(80));
+        assert_eq!(parse_charge_limit_arg(&args), ChargeLimitArg::Value(80));
         let invalid: Vec<String> = ["--charge-limit", "abc"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(parse_charge_limit_arg(&invalid), None);
+        assert_eq!(
+            parse_charge_limit_arg(&invalid),
+            ChargeLimitArg::Malformed,
+            "an unusable value must not read as an absent token"
+        );
         let dangling: Vec<String> = ["--charge-limit"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(parse_charge_limit_arg(&dangling), None);
+        assert_eq!(parse_charge_limit_arg(&dangling), ChargeLimitArg::Malformed);
+    }
+
+    #[test]
+    fn parse_charge_limit_arg_malformed_values_fail_closed() {
+        // Look-alike digits (letter O), out-of-range, signed, fractional and
+        // empty values are all unusable. None may degrade into the config
+        // read that only an absent token may trigger.
+        for bad in ["8O", "256", "-1", "80.0", ""] {
+            let mut args: Vec<String> = ["framework-crate.exe", "--handover", "--charge-limit"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            args.push(bad.to_string());
+            assert_eq!(
+                parse_charge_limit_arg(&args),
+                ChargeLimitArg::Malformed,
+                "{bad:?} must not parse as a limit"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_charge_limit_arg_sentinel_and_absent_shapes() {
+        let sentinel: Vec<String> = ["framework-crate.exe", "--handover", "--no-charge-limit"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_charge_limit_arg(&sentinel),
+            ChargeLimitArg::ExplicitNone
+        );
+        // Neither token: the manual/legacy config shapes stay Absent.
+        let bare: Vec<String> = ["framework-crate.exe", "--handover"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_charge_limit_arg(&bare), ChargeLimitArg::Absent);
+        let manual: Vec<String> = [
+            "framework-crate.exe",
+            "--handover",
+            "--config",
+            "C:\\c.toml",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(parse_charge_limit_arg(&manual), ChargeLimitArg::Absent);
+    }
+
+    #[test]
+    fn parse_charge_limit_arg_both_tokens_are_malformed() {
+        // Contradictory intent fails close even when the value is perfect;
+        // the order of the two tokens must not matter.
+        let limit_first: Vec<String> = ["--handover", "--charge-limit", "80", "--no-charge-limit"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_charge_limit_arg(&limit_first),
+            ChargeLimitArg::Malformed
+        );
+        let none_first: Vec<String> = ["--handover", "--no-charge-limit", "--charge-limit", "80"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_charge_limit_arg(&none_first),
+            ChargeLimitArg::Malformed
+        );
+    }
+
+    #[test]
+    fn parse_charge_limit_arg_equals_forms_are_malformed() {
+        // The task action only ever emits space-separated arguments, so an
+        // equals-form token is a look-alike of real intent. It must fail
+        // closed here rather than read as "neither token given" and degrade
+        // into the config read.
+        let limit_eq: Vec<String> = ["x", "--handover", "--charge-limit=80"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_charge_limit_arg(&limit_eq), ChargeLimitArg::Malformed);
+        let none_eq: Vec<String> = ["x", "--handover", "--no-charge-limit=1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_charge_limit_arg(&none_eq), ChargeLimitArg::Malformed);
+        // An exact valid pair plus a contradicting equals-form token is
+        // ambiguous intent, same rule as the two-token contradiction.
+        let mixed: Vec<String> = ["--handover", "--charge-limit", "80", "--charge-limit=90"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_charge_limit_arg(&mixed), ChargeLimitArg::Malformed);
     }
 
     #[test]
@@ -954,5 +1157,162 @@ mod tests {
         assert_eq!(rc, OK);
         let joined = lines.lock().unwrap().join("\n");
         assert!(joined.contains("charge limit 80% applied"), "{joined}");
+    }
+
+    fn run_phase_with_mock(
+        mock: &std::sync::Arc<crate::cli::ec_wrapper::tests::MockEc>,
+        config_path: Option<&Path>,
+        arg: ChargeLimitArg,
+        lines: &std::sync::Mutex<Vec<String>>,
+    ) -> i32 {
+        run_ec_phase_with(&**mock, config_path, arg, &mut |l| {
+            lines.lock().unwrap().push(l.to_string())
+        })
+    }
+
+    fn write_config(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    const CONFIG_LIMIT_80: &str = "[battery.charge_limit_max_pct]\nenabled = true\nvalue = 80\n";
+
+    /// End-to-end over the `EcHw` seam: a corrupt `--charge-limit` token is
+    /// an authoritative refusal — the trace names the refusal, the run
+    /// exits EC_PARTIAL, the fan handover ops still run, and
+    /// `charge_limit_set` is never called. The control config (which the
+    /// config branch would have applied as 80) proves the refusal never
+    /// degrades into the config read.
+    #[test]
+    fn malformed_charge_limit_arg_refuses_write_and_keeps_fan_handover() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), CONFIG_LIMIT_80);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, Some(&cfg), ChargeLimitArg::Malformed, &lines);
+        assert_eq!(rc, EC_PARTIAL, "a refused write must never exit OK");
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["autofanctrl".to_string(), "thermal".to_string()],
+            "the fan handover steps must run as usual, with no charge-limit write"
+        );
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("refusing the charge-limit write"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("handover: config "),
+            "the config branch must never run for a malformed argument: {joined}"
+        );
+    }
+
+    /// The registered sentinel shape (`--no-charge-limit`): deliberate skip
+    /// — no write, no config read (the control config with limit 80 stays
+    /// untouched), no error, fan handover as usual.
+    #[test]
+    fn explicit_no_charge_limit_skips_write_and_config() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), CONFIG_LIMIT_80);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, Some(&cfg), ChargeLimitArg::ExplicitNone, &lines);
+        assert_eq!(rc, OK);
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["autofanctrl".to_string(), "thermal".to_string()]
+        );
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(
+            !joined.contains("handover: config "),
+            "the sentinel must not touch the config branch: {joined}"
+        );
+    }
+
+    /// Regression pin for the manual/legacy shape: with neither token
+    /// (bare `--handover` or `--handover --config <path>`) the config read
+    /// still runs and applies the persisted limit unchanged.
+    #[test]
+    fn absent_arg_still_reads_config_and_applies_limit() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), CONFIG_LIMIT_80);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, Some(&cfg), ChargeLimitArg::Absent, &lines);
+        assert_eq!(rc, OK);
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec![
+                "autofanctrl".to_string(),
+                "thermal".to_string(),
+                "charge_limit_set(0,80)".to_string()
+            ]
+        );
+    }
+
+    /// The config-load failure trace stays at category level: the loader's
+    /// own error text demonstrably carries a line of the file (asserted
+    /// directly, as the leak-vector record), while the trace keeps only the
+    /// fixed wording — never the file content.
+    #[test]
+    fn absent_config_failure_does_not_echo_file_content() {
+        let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), "SENTINEL_FILE_CONTENT = [\n");
+        // Leak-vector proof: this is exactly why forwarding the error text
+        // into the SYSTEM-written, user-readable log is refused.
+        let raw = crate::config::load_from(&cfg).expect_err("must fail to parse");
+        assert!(
+            raw.contains("SENTINEL_FILE_CONTENT"),
+            "loader error unexpectedly carries no content: {raw}"
+        );
+        let lines = std::sync::Mutex::new(Vec::new());
+        let rc = run_phase_with_mock(&mock, Some(&cfg), ChargeLimitArg::Absent, &lines);
+        assert_eq!(rc, OK, "the fan handover landed; nothing else was asked");
+        assert_eq!(
+            *mock.ops.lock().unwrap(),
+            vec!["autofanctrl".to_string(), "thermal".to_string()]
+        );
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(
+            joined.contains("handover: config load failed; charge limit untouched"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("SENTINEL_FILE_CONTENT"),
+            "the trace must never echo config file content: {joined}"
+        );
+    }
+
+    /// Argument-supplied limits keep the pre-existing clamp behavior at
+    /// the resolution point (out-of-band values clamp, they are not
+    /// rejected).
+    #[test]
+    fn value_arg_clamps_before_write() {
+        let high = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines_h = std::sync::Mutex::new(Vec::new());
+        assert_eq!(
+            run_phase_with_mock(&high, None, ChargeLimitArg::Value(200), &lines_h),
+            OK
+        );
+        assert!(
+            high.ops
+                .lock()
+                .unwrap()
+                .contains(&"charge_limit_set(0,100)".to_string())
+        );
+        let low = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
+        let lines_l = std::sync::Mutex::new(Vec::new());
+        assert_eq!(
+            run_phase_with_mock(&low, None, ChargeLimitArg::Value(10), &lines_l),
+            OK
+        );
+        assert!(
+            low.ops
+                .lock()
+                .unwrap()
+                .contains(&"charge_limit_set(0,25)".to_string())
+        );
     }
 }

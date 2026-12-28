@@ -16,12 +16,14 @@
 //! written on every sign-out and not on lock or disconnect. The 30 s delay
 //! lets winlogon finish killing session processes first.
 //!
-//! The action runs `framework-crate.exe --handover --charge-limit <pct>` as
-//! SYSTEM: reconnect the EC, hand the fan back to firmware (`autofanctrl`),
-//! re-apply the limit captured at registration, and log to
-//! `%ProgramData%\framework-crate\handover.log`. Passing the limit in the
-//! action means SYSTEM never reads a user-writable config; manual/legacy
-//! `--config` runs are still accepted by the headless mode.
+//! The action runs `framework-crate.exe --handover --charge-limit <pct>` —
+//! or `--handover --no-charge-limit` when no limit is in effect — as SYSTEM:
+//! reconnect the EC, hand the fan back to firmware (`autofanctrl`), re-apply
+//! the limit captured at registration, and log to
+//! `%ProgramData%\framework-crate\handover.log`. Passing the limit (or its
+//! deliberate absence) in the action means SYSTEM never reads a user-writable
+//! config; manual/legacy bare or `--config` runs are still accepted by the
+//! headless mode.
 //!
 //! Security: because the action runs as SYSTEM, the exe must live under
 //! Program Files (see `validate_system_exe_location`). Otherwise any user
@@ -169,7 +171,10 @@ fn build_handover_task_xml(command: &str, args: &str) -> String {
 }
 
 /// Builds the handover task document for `exe` with the effective charge
-/// limit captured at registration (`None` = no charge-limit write).
+/// limit captured at registration. `None` emits the explicit
+/// `--no-charge-limit` sentinel so the headless run never has to guess:
+/// only an argument set produced by an older build (or typed by hand)
+/// reaches the config-reading path.
 ///
 /// Pure: no I/O, so the document is verifiable by `cargo test` without
 /// administrator rights. NOTE: no `RestartOnFailure` on purpose — a retry
@@ -186,7 +191,7 @@ pub(crate) fn build_handover_task(exe: &str, charge_limit: Option<u8>) -> Result
                 crate::style::CHARGE_LIMIT_MAX as u8
             )
         ),
-        None => "--handover".to_string(),
+        None => "--handover --no-charge-limit".to_string(),
     };
     Ok(build_handover_task_xml(&format!("\"{exe}\""), &args))
 }
@@ -432,7 +437,10 @@ mod tests {
     #[test]
     fn handover_task_omits_unset_charge_limit() {
         let xml = build_handover_task(r"C:\app\framework-crate.exe", None).expect("ok");
-        assert!(xml.contains("<Arguments>--handover<"));
+        // Sentinel verbatim: an unset limit is an explicit opt-out token,
+        // never a bare `--handover` that the runtime would have to guess
+        // about (bare arguments are the manual/legacy config-reading shape).
+        assert!(xml.contains("<Arguments>--handover --no-charge-limit<"));
         assert!(!xml.contains("--charge-limit"));
     }
 
