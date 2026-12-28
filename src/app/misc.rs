@@ -195,6 +195,12 @@ impl App {
                 self.config_load_warning = None;
                 Some(Task::none())
             }
+            Message::DismissHandoverWarning => {
+                // The status file stays on disk (the next handover run owns
+                // its lifecycle); only this startup's banner goes away.
+                self.handover_failure = None;
+                Some(Task::none())
+            }
             Message::CollectDebugInfo => {
                 let mut report = String::with_capacity(1024);
                 report.push_str("=== Framework Crate Debug Report ===\n\n");

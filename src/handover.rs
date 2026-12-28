@@ -11,7 +11,11 @@
 //! file. The fan handover never depends on the argument outcome: thermal
 //! safety outranks a parameter-integrity error. A trace is appended to
 //! `%ProgramData%\framework-crate\handover.log` so the run is verifiable
-//! after the next sign-in.
+//! after the next sign-in. Each executed exit path (deferred skips excepted)
+//! also records a structured result in `handover_status.json` next to the
+//! log (see `handover_status`), which the app reads once at startup to
+//! surface failures in a warning banner; writing it is a pure side effect
+//! that never changes any exit code.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,7 @@ use std::time::Duration;
 
 use crate::cli::EcHw;
 use crate::cli::ec_wrapper::ChargeLimitSetOutcome;
+use crate::handover_status::{HandoverOutcome, OutcomeTracker, StatusWriter};
 
 /// Exit codes: 0 = done or deliberately skipped, 1 = cannot talk to the EC,
 /// 2 = EC connected but a command failed.
@@ -259,6 +264,20 @@ impl Trace {
             append_line(path, line);
         }
     }
+
+    /// Companion status file for this run, a sibling of
+    /// `handover.log`. Enabled exactly when the trace pipeline accepted the
+    /// directory: the same gates that proved the location safe for SYSTEM
+    /// writes (dir hardening, plain-file check, ACL audit) are what the
+    /// status file relies on, so a rejected trace directory never gets a
+    /// world-influenced status file the app would later trust.
+    fn status_writer(&self) -> StatusWriter {
+        StatusWriter::new(
+            self.path
+                .as_ref()
+                .map(|p| p.with_file_name(crate::handover_status::STATUS_FILE_NAME)),
+        )
+    }
 }
 
 /// Whether another instance of this exe is running in any session.
@@ -477,6 +496,7 @@ pub fn run(args: &[String]) -> i32 {
     let charge_limit = parse_charge_limit_arg(args);
     let (log_path, protected) = log_path_for(config_path.as_deref());
     let trace = Trace::open(log_path, protected);
+    let status = trace.status_writer();
     let epoch_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -489,6 +509,10 @@ pub fn run(args: &[String]) -> i32 {
     ));
     if let Some(reason) = handover_blocked() {
         trace.line(&format!("handover: {reason}; skipping"));
+        // A deferred run touches the status file not at all: it is neither
+        // a success that may clear a record nor a failure that may replace
+        // one, and writing anything here would silently erase an earlier,
+        // still-unacknowledged failure the next app start should show.
         return OK;
     }
 
@@ -497,8 +521,17 @@ pub fn run(args: &[String]) -> i32 {
     // full five-minute Task Scheduler limit.
     let (tx, rx) = channel();
     let worker_trace = trace.clone();
+    let worker_status = status.clone();
     std::thread::spawn(move || {
-        let rc = run_ec_phase(config_path.as_deref(), charge_limit, &worker_trace);
+        let rc = run_ec_phase(
+            config_path.as_deref(),
+            charge_limit,
+            &worker_trace,
+            &worker_status,
+        );
+        // Writing the status file is the worker's last act before sending
+        // the result, so whenever recv() yields Ok(rc) the file already
+        // carries this run's outcome.
         let _ = tx.send(rc);
     });
     match rx.recv_timeout(EC_PHASE_TIMEOUT) {
@@ -508,12 +541,37 @@ pub fn run(args: &[String]) -> i32 {
                 "handover: timed out after {}s; EC may be wedged",
                 EC_PHASE_TIMEOUT.as_secs()
             ));
+            // The hung worker may still wake and overwrite this with its
+            // own outcome before the process exits; both records describe
+            // the same run, and the exit code here is unchanged either way.
+            record_status(
+                &status,
+                &trace,
+                HandoverOutcome::TimedOut,
+                "EC phase exceeded its time budget",
+            );
             EC_PARTIAL
         }
         Err(RecvTimeoutError::Disconnected) => {
             trace.line("handover: worker exited without a result");
+            record_status(
+                &status,
+                &trace,
+                HandoverOutcome::Crash,
+                "EC worker thread exited without a result",
+            );
             EC_PARTIAL
         }
+    }
+}
+
+/// Writes this run's outcome to the status file. Purely
+/// best-effort: the only observable effect of a write failure is one extra
+/// trace line. Exit codes and the handover sequence itself are never
+/// influenced by the status channel.
+fn record_status(status: &StatusWriter, trace: &Trace, outcome: HandoverOutcome, detail: &str) {
+    if let Err(e) = status.write(outcome, detail) {
+        trace.line(&format!("handover: status write failed: {e}"));
     }
 }
 
@@ -607,7 +665,12 @@ fn run_ec_phase_with(
     rc
 }
 
-fn run_ec_phase(config_path: Option<&Path>, charge_limit: ChargeLimitArg, trace: &Trace) -> i32 {
+fn run_ec_phase(
+    config_path: Option<&Path>,
+    charge_limit: ChargeLimitArg,
+    trace: &Trace,
+    status: &StatusWriter,
+) -> i32 {
     // Panic quarantine (EC dependency mutex poisoning): a poisoned EC
     // dependency mutex makes `EcClient::new()` panic, which used to unwind
     // this worker thread and leave the timeout parent with only "worker
@@ -624,6 +687,12 @@ fn run_ec_phase(config_path: Option<&Path>, charge_limit: ChargeLimitArg, trace:
         Ok(ec) => ec,
         Err(e) => {
             trace.line(&format!("handover: EC connect failed: {e}"));
+            record_status(
+                status,
+                trace,
+                HandoverOutcome::EcInitFailed,
+                "EC connect failed",
+            );
             return EC_UNAVAILABLE;
         }
     };
@@ -631,9 +700,33 @@ fn run_ec_phase(config_path: Option<&Path>, charge_limit: ChargeLimitArg, trace:
     // writing so the running app's fan control is not clobbered.
     if let Some(reason) = handover_blocked() {
         trace.line(&format!("handover: {reason} before EC writes; skipping"));
+        // Deferred: the status file stays untouched (see run()'s note — a
+        // skip must never displace an earlier failure record).
         return OK;
     }
-    let rc = run_ec_phase_with(&ec, config_path, charge_limit, &mut |line| trace.line(line));
+    // The decision core below stays untouched: the outcome is derived on
+    // the side by classifying its fixed trace lines (every failure branch
+    // emits one), so no rc decision depends on the status channel.
+    let mut tracker = OutcomeTracker::default();
+    let rc = run_ec_phase_with(&ec, config_path, charge_limit, &mut |line| {
+        if let Some((outcome, detail)) = crate::handover_status::classify_trace_line(line) {
+            tracker.raise(outcome, detail);
+        }
+        trace.line(line);
+    });
+    let outcome = match tracker.outcome() {
+        HandoverOutcome::Success => match rc {
+            OK => HandoverOutcome::Success,
+            // Defensive floor: every core branch that moves rc off OK
+            // emits a classifiable line, so landing here means a future
+            // edit added an unclassified failure. Keep the status file
+            // honest from the exit code if that ever happens.
+            EC_UNAVAILABLE => HandoverOutcome::EcInitFailed,
+            _ => HandoverOutcome::WriteFailed,
+        },
+        other => other,
+    };
+    record_status(status, trace, outcome, tracker.detail());
     trace.line(&format!("handover: done rc={rc}"));
     rc
 }

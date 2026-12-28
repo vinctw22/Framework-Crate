@@ -17,6 +17,7 @@ mod ec_serial;
 mod fan_control;
 mod file_dialog;
 mod handover;
+mod handover_status;
 mod log_dedup;
 mod probe;
 mod style;

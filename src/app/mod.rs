@@ -129,6 +129,7 @@ pub enum Message {
     SettingsToggled,
     InitComplete,
     DismissConfigWarning,
+    DismissHandoverWarning,
     KblightChanged(u32),
     FpLedLevelChanged(&'static str),
     EcOpResult(Option<String>),
@@ -227,6 +228,11 @@ pub struct App {
     pub startup_launch_touched: bool,
     pub startup_launch_error: Option<String>,
     pub config_load_warning: Option<String>,
+    /// Banner text for a failed sign-out `--handover` run, built
+    /// once at startup from `handover_status.json` (missing/corrupt files
+    /// are ignored, the file is never deleted). Dismiss hides it until the
+    /// next startup, when the file is read again.
+    pub handover_failure: Option<String>,
     pub show_quit_warning: bool,
     pub closing_window_id: Option<iced::window::Id>,
     pub quit_duty_value: u32,
@@ -539,6 +545,17 @@ impl App {
                     pm_table,
                 });
         }
+        // One-shot read of the previous `--handover` run's status
+        // file (the same run whose task the startup below reconciles). A
+        // single small validated read on the main thread before the event
+        // loop starts — no runtime polling, no second startup path;
+        // missing, corrupt or unreadable files resolve to None silently.
+        // Tests never touch the real ProgramData file.
+        #[cfg(not(test))]
+        let handover_failure =
+            crate::handover_status::read_failure().map(|status| status.banner_text());
+        #[cfg(test)]
+        let handover_failure: Option<String> = None;
         let app = App {
             cli_present: false,
             startup_error: None,
@@ -558,6 +575,7 @@ impl App {
             startup_launch_error: None,
             start_minimized,
             config_load_warning,
+            handover_failure,
             show_quit_warning: false,
             closing_window_id: None,
             quit_duty_value: 45,

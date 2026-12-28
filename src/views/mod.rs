@@ -271,14 +271,18 @@ impl ViewSnapshot {
     }
 }
 
-pub(crate) fn warning_banner(pal: crate::style::Palette, msg: String) -> Element<'static, Message> {
+pub(crate) fn warning_banner(
+    pal: crate::style::Palette,
+    msg: String,
+    dismiss: Message,
+) -> Element<'static, Message> {
     container(
         row![
             colored_dot(pal.warning, 8.0),
             text(msg).size(FONT_BODY),
             space::horizontal(),
             button(text("Dismiss").size(FONT_SMALL))
-                .on_press(Message::DismissConfigWarning)
+                .on_press(dismiss)
                 .style(btn_style),
         ]
         .align_y(iced::Alignment::Center)
@@ -416,12 +420,24 @@ pub fn view_main(app: &App) -> Element<'_, Message> {
         Some(warning_banner(
             pal,
             "Config save failed - changes may not persist after restart".to_string(),
+            Message::DismissConfigWarning,
         ))
     } else {
-        app.config_load_warning
-            .as_ref()
-            .map(|msg| warning_banner(pal, format!("Config load failed (using defaults): {}", msg)))
+        app.config_load_warning.as_ref().map(|msg| {
+            warning_banner(
+                pal,
+                format!("Config load failed (using defaults): {}", msg),
+                Message::DismissConfigWarning,
+            )
+        })
     };
+    // Startup feedback for the last sign-out EC handover run. The
+    // text is pre-composed from structured fields only (category, UTC time,
+    // sanitized detail) when the status file is read; see handover_status.
+    let handover_warning = app
+        .handover_failure
+        .as_ref()
+        .map(|msg| warning_banner(pal, msg.clone(), Message::DismissHandoverWarning));
     let cli_warning = if app.init_complete && !app.cli_present {
         Some(
             container(
@@ -501,13 +517,27 @@ pub fn view_main(app: &App) -> Element<'_, Message> {
 
     let mut root = column![header].spacing(5);
     // Keep banner slot always present to preserve Tree state when warnings appear.
-    let banner_slot: Element<'_, Message> = match (config_warning, cli_warning) {
-        (Some(w), None) => container(w).padding(iced::Padding::from([4, 0])).into(),
-        (None, Some(w)) => container(w).padding(iced::Padding::from([4, 0])).into(),
-        (Some(w1), Some(w2)) => container(column![w1, w2].spacing(4))
-            .padding(iced::Padding::from([4, 0]))
-            .into(),
-        (None, None) => container(space()).into(),
+    let banners: Vec<Element<'static, Message>> = [
+        config_warning,
+        handover_warning,
+        cli_warning.map(Element::from),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let banner_slot: Element<'_, Message> = match banners.len() {
+        0 => container(space()).into(),
+        1 => {
+            let w = banners.into_iter().next().expect("length checked");
+            container(w).padding(iced::Padding::from([4, 0])).into()
+        }
+        _ => container(
+            banners
+                .into_iter()
+                .fold(column![].spacing(4), |col, w| col.push(w)),
+        )
+        .padding(iced::Padding::from([4, 0]))
+        .into(),
     };
     root = root.push(banner_slot);
     let root = root.push(content);
