@@ -203,6 +203,11 @@ fn log_file_is_plain(path: &Path) -> Result<bool, String> {
 #[derive(Clone)]
 struct Trace {
     path: Option<PathBuf>,
+    /// Whether the accepted directory came through the protected
+    /// (ProgramData) chain with hardening applied, not the trace-only
+    /// fallback. Gates [`Trace::status_writer`]; see its doc for why the
+    /// fallback must stay trace-only.
+    protected: bool,
 }
 
 impl Trace {
@@ -229,11 +234,17 @@ impl Trace {
                         "handover: {} is not a plain single-link file; trace disabled",
                         path.display()
                     );
-                    return Self { path: None };
+                    return Self {
+                        path: None,
+                        protected: false,
+                    };
                 }
                 Err(e) => {
                     eprintln!("handover: {e}; trace disabled");
-                    return Self { path: None };
+                    return Self {
+                        path: None,
+                        protected: false,
+                    };
                 }
             }
             match crate::config::has_untrusted_modify_ace(&path) {
@@ -242,7 +253,10 @@ impl Trace {
                         "handover: {} has a modify ACE for an untrusted principal; trace disabled",
                         path.display()
                     );
-                    return Self { path: None };
+                    return Self {
+                        path: None,
+                        protected: false,
+                    };
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -250,12 +264,16 @@ impl Trace {
                         "handover: cannot verify {}: {e}; trace disabled",
                         path.display()
                     );
-                    return Self { path: None };
+                    return Self {
+                        path: None,
+                        protected: false,
+                    };
                 }
             }
         }
         Self {
             path: ready.then_some(path),
+            protected: ready && protected,
         }
     }
 
@@ -266,15 +284,24 @@ impl Trace {
     }
 
     /// Companion status file for this run, a sibling of
-    /// `handover.log`. Enabled exactly when the trace pipeline accepted the
-    /// directory: the same gates that proved the location safe for SYSTEM
-    /// writes (dir hardening, plain-file check, ACL audit) are what the
-    /// status file relies on, so a rejected trace directory never gets a
-    /// world-influenced status file the app would later trust.
+    /// `handover.log`. Enabled only when the trace pipeline accepted the
+    /// directory AND that directory came from the protected chain: the
+    /// same gates that proved the location safe for SYSTEM writes (dir
+    /// hardening, plain-file check, ACL audit) are what the status file
+    /// relies on, and the app-side reader resolves the file under
+    /// ProgramData and refuses user-owned locations at its own ACL gate.
+    /// A trace-only fallback directory (no ProgramData: config dir, then
+    /// temp) therefore gets no status file: writing there would leave a
+    /// SYSTEM-owned artifact in user-writable space that the reader can
+    /// never accept, a feedback channel that looks wired but is silently
+    /// dead. The fallback run disables the writer exactly like a rejected
+    /// directory gate (disabled writer, quiet, exit code untouched); its
+    /// trace keeps writing as before.
     fn status_writer(&self) -> StatusWriter {
         StatusWriter::new(
             self.path
                 .as_ref()
+                .filter(|_| self.protected)
                 .map(|p| p.with_file_name(crate::handover_status::STATUS_FILE_NAME)),
         )
     }
@@ -995,6 +1022,64 @@ mod tests {
         }
     }
 
+    /// The no-ProgramData fallback keeps tracing but must never get a
+    /// status file: the app-side reader only resolves and trusts the
+    /// protected location, so a file written to the fallback is silent
+    /// feedback loss plus a SYSTEM-owned artifact in user-writable space.
+    /// Zero file touch — not even a temp file — and the trace itself
+    /// stays usable there.
+    #[test]
+    fn status_writer_disabled_for_unprotected_fallback_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("fallback");
+        let trace = Trace::open(nested.join("handover.log"), false);
+        trace
+            .status_writer()
+            .write(HandoverOutcome::WriteFailed, "autofanctrl failed")
+            .expect("a disabled writer still reports success");
+        assert!(
+            !nested
+                .join(crate::handover_status::STATUS_FILE_NAME)
+                .exists(),
+            "the fallback directory must not receive a status file"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&nested).unwrap().collect();
+        assert!(
+            leftovers.is_empty(),
+            "a disabled writer must not create anything: {leftovers:?}"
+        );
+        trace.line("handover: fallback trace still lands");
+        assert!(
+            nested.join("handover.log").exists(),
+            "trace writing unchanged"
+        );
+    }
+
+    /// Positive half of the wiring: with the protected flag set, the
+    /// writer is enabled and lands the sibling file. Built from the
+    /// struct directly because driving `Trace::open` with
+    /// `protected == true` would run the real directory hardening (ACL
+    /// writes) from a unit test; the write path itself is pinned in
+    /// `handover_status`'s writer tests.
+    #[test]
+    fn status_writer_enabled_for_protected_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = Trace {
+            path: Some(dir.path().join("handover.log")),
+            protected: true,
+        };
+        trace
+            .status_writer()
+            .write(HandoverOutcome::WriteFailed, "autofanctrl failed")
+            .expect("an enabled writer writes");
+        assert!(
+            dir.path()
+                .join(crate::handover_status::STATUS_FILE_NAME)
+                .exists(),
+            "a protected run must get the status file"
+        );
+    }
+
     #[test]
     fn append_line_appends_to_existing_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -1491,11 +1576,18 @@ mod tests {
         }
     }
 
-    /// Negative anchor over the seam: a fully verified clean run must not
-    /// classify a single line (a false positive would raise a failure banner
-    /// for a run that applied everything).
+    /// Empty fan list (the `thermal()`-returned-`Ok`-without-fans branch):
+    /// no read-back confirmation exists, so the line classifies as
+    /// ReadbackMismatch even though the exit code stays OK — the exit
+    /// code and the status channel are deliberately independent. This
+    /// replaces the former "clean run classifies no failure line" pin
+    /// over the same mock run: pinning that line to `None` pinned a
+    /// behaviour where the run stored `Success` and displaced an earlier
+    /// stored failure. The two success-shaped lines around it keep their
+    /// `None` negative anchors, so the category raise provably comes from
+    /// the fan line alone.
     #[test]
-    fn mirror_success_run_classifies_no_failure_line() {
+    fn mirror_empty_fan_readback_classifies_readback_mismatch() {
         let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
         mock.script_charge_limit_verified();
         let lines = std::sync::Mutex::new(Vec::new());
@@ -1504,7 +1596,10 @@ mod tests {
         assert_mirror_lines(
             &[
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
                 mirror("handover: charge limit 80% applied", None),
             ],
             &lines.lock().unwrap(),
@@ -1525,7 +1620,10 @@ mod tests {
         assert_mirror_lines(
             &[
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
                 mirror(
                     "handover: charge limit 80% written, EC did not confirm: ",
                     Some(HandoverOutcome::ReadbackMismatch),
@@ -1544,7 +1642,10 @@ mod tests {
         assert_mirror_lines(
             &[
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
                 mirror(
                     "handover: charge limit 80% written, EC did not confirm: ",
                     Some(HandoverOutcome::ReadbackMismatch),
@@ -1571,7 +1672,10 @@ mod tests {
                     "handover: autofanctrl failed: ",
                     Some(HandoverOutcome::WriteFailed),
                 ),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
                 mirror(
                     "handover: charge limit 80% written, EC did not confirm: ",
                     Some(HandoverOutcome::ReadbackMismatch),
@@ -1629,7 +1733,10 @@ mod tests {
                     "handover: autofanctrl failed: ",
                     Some(HandoverOutcome::WriteFailed),
                 ),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
                 mirror(
                     "handover: charge limit 80% failed: ",
                     Some(HandoverOutcome::WriteFailed),
@@ -1639,8 +1746,10 @@ mod tests {
         );
     }
 
-    /// Rejected argument: the refusing line maps to ChargeLimitSkipped while
-    /// the fan-handover lines of the same run stay unclassified.
+    /// Rejected argument: the refusing line maps to ChargeLimitSkipped.
+    /// The empty-fan line of the same run raises its own (lower-ranked)
+    /// ReadbackMismatch; ChargeLimitSkipped still wins the run category
+    /// in the tracker, so the banner wording is unaffected.
     #[test]
     fn mirror_malformed_arg_classifies_charge_limit_skipped() {
         let mock = std::sync::Arc::new(crate::cli::ec_wrapper::tests::MockEc::new());
@@ -1654,7 +1763,10 @@ mod tests {
                     Some(HandoverOutcome::ChargeLimitSkipped),
                 ),
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
             ],
             &lines.lock().unwrap(),
         );
@@ -1685,7 +1797,10 @@ mod tests {
                     Some(HandoverOutcome::ConfigMissing),
                 ),
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
             ],
             &lines.lock().unwrap(),
         );
@@ -1702,7 +1817,10 @@ mod tests {
                     Some(HandoverOutcome::ConfigInvalid),
                 ),
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
             ],
             &lines2.lock().unwrap(),
         );
@@ -1740,7 +1858,10 @@ mod tests {
         assert_mirror_lines(
             &[
                 mirror("handover: autofanctrl ok (fan back to firmware)", None),
-                mirror("handover: fan readback returned no fans", None),
+                mirror(
+                    "handover: fan readback returned no fans",
+                    Some(HandoverOutcome::ReadbackMismatch),
+                ),
                 mirror(
                     "handover: EC sequence panicked during charge limit: ",
                     Some(HandoverOutcome::Crash),
@@ -1769,14 +1890,27 @@ mod tests {
         let (production, _) = src
             .split_once("#[cfg(test)]")
             .expect("this module must have a tests mod to slice at");
+        // Anti-truncation guard for the slice itself: `split_once` keeps
+        // the half before the FIRST `#[cfg(test)]`, so a future cfg(test)
+        // item inserted earlier in the production half would silently cut
+        // the scanned area and turn every check below green against a
+        // stale prefix. The command sequence's own definition must
+        // therefore still be inside the slice — a red here means the
+        // scan area was cut, not (only) that the function was renamed.
+        assert!(
+            production.contains("fn run_ec_commands"),
+            "the production slice no longer contains the handover command \
+             sequence; the wording scan below may be reading a truncated area"
+        );
         // Every fixed string classify_trace_line matches on: its three arms
-        // against the charge-limit line family plus the six plain prefixes.
+        // against the charge-limit line family plus the seven plain prefixes.
         for wording in [
             "handover: charge limit ",
             "% written, EC did not confirm: ",
             "% failed: ",
             "handover: autofanctrl failed:",
             "handover: fan readback failed:",
+            "handover: fan readback returned no fans",
             "handover: config file not found (",
             "handover: config load failed",
             "handover: malformed --charge-limit",

@@ -159,9 +159,37 @@ impl OutcomeTracker {
     }
 }
 
+/// Unicode directional-format (bidi) embedding/override code points:
+/// LRE, RLE, PDF, LRO, RLO. They render invisibly and re-order the text
+/// around them, so a single-line banner can be visually forged (a stored
+/// failure rendered to read like something else) without carrying any
+/// control byte that `char::is_control` would catch.
+const BIDI_EMBEDDING_OR_OVERRIDE: (char, char) = ('\u{202A}', '\u{202E}');
+/// Directional isolates: LRI, RLI, FSI, PDI — the modern successors of
+/// the range above, with the same invisible re-ordering effect.
+const BIDI_ISOLATE: (char, char) = ('\u{2066}', '\u{2069}');
+/// Zero-width space, non-joiner, joiner: hide or fuse adjacent visible
+/// characters (e.g. splice a space out of a fixed tag).
+const ZERO_WIDTH: (char, char) = ('\u{200B}', '\u{200D}');
+/// Byte-order mark / zero-width no-break space.
+const ZERO_WIDTH_NO_BREAK_SPACE: char = '\u{FEFF}';
+
+/// Whether `ch` is an invisible formatting character beyond the C0/C1
+/// control ranges that [`char::is_control`] already covers — the strip
+/// list of [`sanitize_trace`], kept out of the hot loop so the code-point
+/// choices stay individually commentable.
+fn invisible_format_char(ch: char) -> bool {
+    (BIDI_EMBEDDING_OR_OVERRIDE.0..=BIDI_EMBEDDING_OR_OVERRIDE.1).contains(&ch)
+        || (BIDI_ISOLATE.0..=BIDI_ISOLATE.1).contains(&ch)
+        || (ZERO_WIDTH.0..=ZERO_WIDTH.1).contains(&ch)
+        || ch == ZERO_WIDTH_NO_BREAK_SPACE
+}
+
 /// Sanitization chokepoint for every free-text string that may reach the
 /// status file and from there the UI banner. Removes CR/LF and every other
-/// control character (C0 and C1, incl. DEL), plus `"` and `\` so sanitized
+/// control character (C0 and C1, incl. DEL), the invisible bidi and
+/// zero-width formatting characters ([`invisible_format_char`], so
+/// stripped text renders as it reads), plus `"` and `\` so sanitized
 /// strings can be embedded in the hand-rolled flat JSON writer without any
 /// escaping — the exact inverse parser therefore never has to accept an
 /// escape (no `\uXXXX` smuggling). Truncates to [`TRACE_MAX_CHARS`]
@@ -173,7 +201,7 @@ pub(crate) fn sanitize_trace(raw: &str) -> String {
         if kept >= TRACE_MAX_CHARS {
             break;
         }
-        if ch.is_control() || ch == '"' || ch == '\\' {
+        if ch.is_control() || ch == '"' || ch == '\\' || invisible_format_char(ch) {
             continue;
         }
         out.push(ch);
@@ -340,6 +368,18 @@ pub(crate) fn classify_trace_line(line: &str) -> Option<(HandoverOutcome, &'stat
         Some((
             HandoverOutcome::ReadbackMismatch,
             "fan readback returned no confirmation",
+        ))
+    } else if line.starts_with("handover: fan readback returned no fans") {
+        // `thermal()` answered with an empty fan list: no read-back
+        // confirmation exists, the same honesty gap as a failed readback.
+        // The exit code stays OK for this branch, so before this arm such
+        // a run stored a `Success` record — which, unlike the trace, is a
+        // lifecycle state: it displaced an earlier stored failure and
+        // silenced the banner for it. The fixed detail distinguishes it
+        // from the failed-readback arm while staying a constant string.
+        Some((
+            HandoverOutcome::ReadbackMismatch,
+            "fan readback returned no fans",
         ))
     } else if line.starts_with("handover: config file not found (") {
         Some((
@@ -710,6 +750,38 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_strips_bidi_and_zero_width_format_chars() {
+        // A trace line with a right-to-left override plus zero-width and
+        // isolate characters spliced in: every one of them renders
+        // invisibly while changing how the visible text is laid out, so
+        // the banner could be visually forged. Nothing but the visible
+        // text may survive.
+        let hostile = "handover: charge limit \u{202E}0% applied\u{200B}\u{200C}\u{200D}\u{FEFF}\u{2066}ok\u{2069}";
+        assert!(hostile.contains('\u{202E}'), "the probe must smuggle RLO");
+        let out = sanitize_trace(hostile);
+        for cp in [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ] {
+            assert!(!out.contains(cp), "U+{:04X} survived: {out}", cp as u32);
+        }
+        assert_eq!(out, "handover: charge limit 0% appliedok");
+        // Writer/parser roundtrip keeps the stripped form (the sanitized
+        // text still embeds without escaping).
+        let status = HandoverStatus {
+            outcome: HandoverOutcome::WriteFailed,
+            timestamp_ms: 0,
+            pid: 1,
+            app_version: "test".to_string(),
+            trace: out,
+        };
+        assert_eq!(
+            HandoverStatus::parse(&status.to_json()).as_ref(),
+            Some(&status)
+        );
+    }
+
+    #[test]
     fn status_json_roundtrips_all_fields() {
         let status = HandoverStatus {
             outcome: HandoverOutcome::ChargeLimitSkipped,
@@ -903,7 +975,9 @@ mod tests {
     /// Loosens the ACL of `path` like an attacker planting a file would.
     /// Returns false when icacls is unavailable or refuses, in which case
     /// the ACL-shape tests skip — same convention as the symlink test
-    /// above for APIs an unprivileged test process cannot drive.
+    /// above for APIs an unprivileged test process cannot drive. A skip
+    /// must always `eprintln!` what it did NOT prove: a silent `return`
+    /// here reads identical to "gate verified" in CI output.
     fn run_icacls(path: &Path, args: &[&str]) -> bool {
         std::process::Command::new("icacls")
             .arg(path)
@@ -944,6 +1018,38 @@ mod tests {
         );
     }
 
+    /// Owner-side complement of the icacls forgery tests, with no icacls
+    /// dependency and no skip path: a status file the suite's executor
+    /// just wrote is owned by that user (never SYSTEM / Administrators /
+    /// TrustedInstaller), so the reader gate must refuse it even though
+    /// its DACL is the clean inherited default. This is the real defense
+    /// surface for a file pre-planted inside a protected directory — a
+    /// user process cannot give its file a trusted owner. Like the
+    /// same-shape pin in `config::acl`'s tests, this asserts the
+    /// rejection outcome (from an unprivileged process the owner and the
+    /// inherited-ACE halves are not individually distinguishable); the
+    /// kernel32 baseline above pins the accepting shape. A red run here
+    /// means the suite executed as a principal the gate accepts as
+    /// owner — the ownership premise, not the gate, broke.
+    #[test]
+    fn acl_gate_rejects_executor_owned_clean_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = status_path(dir.path());
+        let writer = StatusWriter::new(Some(path.clone()));
+        writer
+            .write(
+                HandoverOutcome::WriteFailed,
+                "pre-planted by a user process",
+            )
+            .unwrap();
+        assert!(
+            !status_path_is_trusted(&path),
+            "a user-owned status file must fail the reader gate even with a clean DACL"
+        );
+        // Refusal reads nothing and destroys nothing.
+        assert!(path.exists(), "the gate must never delete the file");
+    }
+
     #[test]
     fn acl_gate_rejects_loose_acl_and_shields_the_banner() {
         // The forged-file scenario the gate exists for: a status file
@@ -957,6 +1063,12 @@ mod tests {
             .write(HandoverOutcome::WriteFailed, "forged")
             .unwrap();
         if !run_icacls(&path, &["/grant", "Everyone:W"]) {
+            eprintln!(
+                "WARNING: icacls could not grant Everyone:W from this test process; \
+                 the forged-ACE file path was NOT exercised and the gate's rejection \
+                 was NOT asserted in this run (see the owner-side test for the \
+                 icacls-free part of this defense)"
+            );
             return; // cannot forge ACLs from this test process
         }
         assert!(
@@ -980,6 +1092,11 @@ mod tests {
             .write(HandoverOutcome::WriteFailed, "forged")
             .unwrap();
         if !run_icacls(dir.path(), &["/grant", "Everyone:(OI)(CI)W"]) {
+            eprintln!(
+                "WARNING: icacls could not grant Everyone:(OI)(CI)W from this test \
+                 process; the loose-parent-directory path was NOT exercised and the \
+                 gate's rejection was NOT asserted in this run"
+            );
             return; // cannot forge ACLs from this test process
         }
         assert!(
@@ -1008,6 +1125,13 @@ mod tests {
             ),
             (
                 "handover: fan readback failed: timeout",
+                HandoverOutcome::ReadbackMismatch,
+            ),
+            (
+                // An empty fan list is no confirmation either; classifying
+                // it as `None` let such a run store `Success` and erase an
+                // earlier stored failure (see the arm in classify_trace_line).
+                "handover: fan readback returned no fans",
                 HandoverOutcome::ReadbackMismatch,
             ),
             (
@@ -1046,11 +1170,15 @@ mod tests {
 
     #[test]
     fn classify_ignores_success_shaped_and_unrelated_lines() {
+        // NB: "handover: fan readback returned no fans" used to sit here as
+        // a success shape. It is a failure line now (see the
+        // classify_maps_failure_trace_lines_to_fixed_details case): an
+        // empty fan list confirms nothing, and pinning it to `None` here
+        // pinned a stored-Success-erases-an-earlier-failure behaviour.
         for line in [
             "handover: start epoch_ms=1 pid=4 config=None charge_limit=Absent",
             "handover: autofanctrl ok (fan back to firmware)",
             "handover: fan readback Fan1=4500rpm, Fan2=4300rpm",
-            "handover: fan readback returned no fans",
             "handover: charge limit 80% applied",
             "handover: steps completed before the panic: [autofanctrl]; not reached: []",
             "handover: done rc=0",
@@ -1136,6 +1264,17 @@ mod tests {
         let (production, _) = src
             .split_once("#[cfg(test)]")
             .expect("this module must have a tests mod to slice at");
+        // Anti-truncation guard for the slice itself: `split_once` keeps
+        // the half before the FIRST `#[cfg(test)]`, so a future cfg(test)
+        // item inserted earlier in the production half would silently cut
+        // the scanned area (and every arm-order edit inside the classifier
+        // would then read green against a stale prefix). The classifier's
+        // own definition must therefore still be inside the slice.
+        assert!(
+            production.contains("fn classify_trace_line"),
+            "the production slice no longer contains classify_trace_line; \
+             the arm-order anchor below may be reading a truncated scan area"
+        );
         let readback = production
             .find("\"% written, EC did not confirm: \"")
             .expect("the read-back arm literal disappeared from classify_trace_line");
