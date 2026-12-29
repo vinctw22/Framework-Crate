@@ -310,15 +310,23 @@ impl App {
                     tracing::error!("Failed to write debug report {}: {}", path.display(), e);
                 }
                 prune_debug_reports(std::env::temp_dir(), MAX_DEBUG_REPORTS);
-                if let Err(e) = std::process::Command::new(crate::util::system32_exe("notepad.exe"))
-                    .arg(&path)
-                    .spawn()
-                {
-                    tracing::error!(
-                        "Failed to open debug report {} in notepad: {}",
-                        path.display(),
-                        e
-                    );
+                // Opening the report is best-effort, but it still may only
+                // use the OS-known System32 tool: when that cannot be
+                // resolved the report just stays on disk (logged), no tool is
+                // resolved from PATH or env.
+                match crate::util::system32_tool("notepad.exe") {
+                    Ok(notepad) => {
+                        if let Err(e) = std::process::Command::new(notepad).arg(&path).spawn() {
+                            tracing::error!(
+                                "Failed to open debug report {} in notepad: {}",
+                                path.display(),
+                                e
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Debug report {} not opened: {}", path.display(), e);
+                    }
                 }
                 Some(Task::none())
             }

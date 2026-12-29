@@ -85,18 +85,17 @@ fn known_program_files() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Resolves the PawnIO DLL location. Only the OS-known Program Files is
+/// consulted; there is deliberately no environment-variable fallback. A
+/// `%ProgramW6432%` (or `HKCU\Environment`) override is reachable by any
+/// same-user process and would redirect this lookup to an attacker-writable
+/// directory, so when the shell folder cannot be resolved the fixed default
+/// path is returned instead and every consumer fails closed on it
+/// (`verify_dll_path` canonicalizes and anchors, `is_pawnio_installed`
+/// reports "not installed").
 fn resolved_dll_path() -> std::path::PathBuf {
     if let Some(pf) = known_program_files() {
         let cand = pf.join("PawnIO").join("PawnIOLib.dll");
-        if cand.exists() {
-            return cand;
-        }
-    }
-    // Fallback for non-standard layouts; verify_dll_path still enforces prefix.
-    if let Ok(pf) = std::env::var("ProgramW6432") {
-        let cand = std::path::PathBuf::from(pf)
-            .join("PawnIO")
-            .join("PawnIOLib.dll");
         if cand.exists() {
             return cand;
         }
@@ -174,7 +173,11 @@ fn trusted_winget_path(path: &std::path::Path) -> bool {
 }
 
 fn winget_package_from_appx() -> Option<std::path::PathBuf> {
-    let mut command = std::process::Command::new(crate::util::powershell_exe());
+    let Some(powershell) = crate::util::powershell_exe() else {
+        tracing::warn!("System32 unresolved; cannot run the winget package lookup");
+        return None;
+    };
+    let mut command = std::process::Command::new(powershell);
     command.args([
         "-NoProfile",
         "-NonInteractive",
@@ -604,14 +607,66 @@ pub fn update_pawnio_modules(amd: bool) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthenticodeOutcome {
     Valid,
+    /// The file is not correctly signed, or not signed by the expected
+    /// vendor: both refuse the DLL.
     Invalid,
+    /// No verdict could be reached (verification tooling unavailable); also
+    /// refuses the DLL, but is retried after the cache entry ages out.
     Unavailable,
+}
+
+/// Vendor identity the loader binds to, as leaf-certificate subject
+/// attributes: the common name and organization of the code-signing
+/// certificate the vendor publishes its PawnIO releases with.
+///
+/// A valid chain alone is not enough — any legitimately signed binary
+/// (including a Microsoft-signed one) chains to a trusted root, so the
+/// identity half is what turns "some trusted publisher" into "the PawnIO
+/// publisher".
+///
+/// Maintenance point: when the vendor rotates its code-signing certificate
+/// these constants must be updated in lockstep with the new release. Until
+/// that update ships, the failure mode is deliberately conservative: the DLL
+/// is reported as not valid and the UI shows the signature error state; no
+/// unverified DLL is ever loaded.
+const PINNED_SIGNER_COMMON_NAME: &str = "namazso.eu";
+const PINNED_SIGNER_ORGANIZATION: &str = "namazso";
+
+/// Compares extracted subject attributes against the pinned vendor identity.
+///
+/// Whole-attribute equality only, so no suffix or substring can impersonate
+/// the vendor (`namazso.eu.evil`, `namazso.eu `, or
+/// `evil namazso.eu` all fail). ASCII case is ignored because X.500
+/// directory strings carry no case guarantee; no other normalization is
+/// applied, so an unexpected spelling fails closed.
+fn signer_identity_matches(common_name: &str, organization: &str) -> bool {
+    common_name.eq_ignore_ascii_case(PINNED_SIGNER_COMMON_NAME)
+        && organization.eq_ignore_ascii_case(PINNED_SIGNER_ORGANIZATION)
+}
+
+/// Subject attribute OIDs for the leaf certificate lookup below.
+const OID_RDN_COMMON_NAME: &std::ffi::CStr = c"2.5.4.3";
+const OID_RDN_ORGANIZATION: &std::ffi::CStr = c"2.5.4.10";
+
+/// The leading pair of the PKCS#7 signer-info: issuer and serial number of
+/// the certificate that produced the signature. Both signer-info revisions
+/// start with Version, Issuer, SerialNumber, so reading only these two
+/// blobs keeps the layout correct regardless of the revision that signed the
+/// file, and `CryptMsgGetParam` guarantees the referenced bytes are copied
+/// into the caller's buffer.
+#[repr(C)]
+struct SignerIssuerAndSerial {
+    issuer: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+    serial: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
 }
 
 /// Cached Authenticode verdict for the loaded DLL. Clearable on purpose:
 /// `reset_dll_fns` drops it so an upgraded DLL is re-verified instead of
 /// inheriting the previous file's result. Unavailable verdicts are cached for
 /// a short TTL so a failing PowerShell cannot be respawned on every CPU poll.
+/// Only the combined verdict is ever stored: `Valid` in this cache always
+/// means chain *and* vendor identity passed, so no entry can hold a
+/// chain-only verdict.
 static AUTHENTICODE: parking_lot::Mutex<
     Option<(std::path::PathBuf, AuthenticodeOutcome, std::time::Instant)>,
 > = parking_lot::Mutex::new(None);
@@ -681,8 +736,26 @@ fn classify_authenticode_output(success: bool, stdout: &[u8]) -> AuthenticodeOut
     }
 }
 
+/// Full Authenticode gate for the DLL: the signature must chain to a trusted
+/// root *and* come from the pinned vendor. `Valid` is only ever returned when
+/// both halves passed, so a chain-only verdict cannot be cached or acted on.
 fn check_authenticode(p: &std::path::Path) -> AuthenticodeOutcome {
-    let mut command = std::process::Command::new(crate::util::powershell_exe());
+    match check_signature_chain(p) {
+        AuthenticodeOutcome::Valid => check_signer_identity(p),
+        other => other,
+    }
+}
+
+/// Chain half of the gate: asks the OS whether the file's signature is valid
+/// against the system trust store. Says nothing about who signed, which is
+/// why the vendor half exists.
+fn check_signature_chain(p: &std::path::Path) -> AuthenticodeOutcome {
+    let Some(powershell) = crate::util::powershell_exe() else {
+        // No verdict can be reached without the tool: fail closed.
+        warn!("System32 unresolved; the authenticode check cannot run");
+        return AuthenticodeOutcome::Unavailable;
+    };
+    let mut command = std::process::Command::new(powershell);
     command.args([
         "-NoProfile",
         "-Command",
@@ -697,6 +770,247 @@ fn check_authenticode(p: &std::path::Path) -> AuthenticodeOutcome {
         Ok(out) => classify_authenticode_output(out.status.success(), &out.stdout),
         Err(_) => AuthenticodeOutcome::Unavailable,
     }
+}
+
+/// Vendor half of the gate: compares the leaf subject of the certificate that
+/// actually produced the signature against the pinned vendor identity.
+/// Attributes that cannot be read at all are `Unavailable` (a signature the
+/// OS cannot describe is never a pass); attributes that read but do not match
+/// are `Invalid`.
+fn check_signer_identity(p: &std::path::Path) -> AuthenticodeOutcome {
+    let (common_name, organization) = match file_signer_identity(p) {
+        Ok(identity) => identity,
+        Err(detail) => {
+            warn!("PawnIO DLL signer identity unreadable: {detail}");
+            return AuthenticodeOutcome::Unavailable;
+        }
+    };
+    let matched = match (common_name.as_deref(), organization.as_deref()) {
+        (Some(cn), Some(org)) => signer_identity_matches(cn, org),
+        _ => false,
+    };
+    if matched {
+        return AuthenticodeOutcome::Valid;
+    }
+    // The log keeps the file's own subject for forensics; the pinned identity
+    // stays in the source constant and never reaches UI-facing text.
+    warn!(
+        "PawnIO DLL signer identity mismatch (leaf subject CN={common_name:?}, O={organization:?})"
+    );
+    AuthenticodeOutcome::Invalid
+}
+
+/// Subject common name and organization of the leaf certificate that signed
+/// `p`, read from the file's own embedded PKCS#7 signature.
+///
+/// The signer certificate is resolved through the signature's issuer plus
+/// serial number, never by scanning the embedded certificates for a familiar
+/// name: a hostile file can embed the real vendor certificate as an extra
+/// certificate inside its own signature, and only the signer-info binding
+/// proves which certificate actually produced it.
+///
+/// A missing attribute stays `None` rather than defaulting to anything: the
+/// caller then cannot confirm the vendor and refuses the DLL.
+fn file_signer_identity(p: &std::path::Path) -> Result<(Option<String>, Option<String>), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CertCloseStore, CryptMemFree,
+        CryptMsgClose, CryptQueryObject,
+    };
+
+    let wide: Vec<u16> = p
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut content_type = 0;
+    let mut store = std::ptr::null_mut();
+    let mut msg = std::ptr::null_mut();
+    let mut context = std::ptr::null_mut();
+
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call; every
+    // out pointer is a valid local the API writes into; the returned store,
+    // message and context are released below on every path; no handle is
+    // dereferenced here, only handed to further certificate APIs.
+    unsafe {
+        let queried = CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr() as *const core::ffi::c_void,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            std::ptr::null_mut(),
+            &mut content_type,
+            std::ptr::null_mut(),
+            &mut store,
+            &mut msg,
+            &mut context,
+        );
+        let outcome = if queried == 0 {
+            Err("file carries no embedded signature".to_string())
+        } else if content_type != CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED
+            || msg.is_null()
+            || store.is_null()
+        {
+            Err("unexpected embedded signature layout".to_string())
+        } else {
+            signer_identity_from_message(store, msg)
+        };
+        if !context.is_null() {
+            CryptMemFree(context);
+        }
+        if !msg.is_null() {
+            CryptMsgClose(msg);
+        }
+        if !store.is_null() {
+            CertCloseStore(store, 0);
+        }
+        outcome
+    }
+}
+
+/// Signing certificate's subject attributes, read from an open PKCS#7 message
+/// and the certificate store that was extracted with it.
+///
+/// SAFETY: `store` and `msg` must be the live handles of a successful
+/// `CryptQueryObject` on an embedded signed message and must stay open for
+/// the whole call: the message owns the memory the returned structure
+/// pointers refer to.
+unsafe fn signer_identity_from_message(
+    store: *mut core::ffi::c_void,
+    msg: *mut core::ffi::c_void,
+) -> Result<(Option<String>, Option<String>), String> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM,
+        CertFindCertificateInStore, CertFreeCertificateContext, CryptMsgGetParam,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+
+    let mut size: u32 = 0;
+    // SAFETY: `msg` is a live message handle (caller contract) and a null
+    // data pointer with a live size out-parameter is the documented
+    // size-query form of this call.
+    let sized =
+        unsafe { CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, ptr::null_mut(), &mut size) };
+    if sized == 0 || size == 0 {
+        return Err("signer info not readable".to_string());
+    }
+    // Second call copies the structure plus everything it points to, so the
+    // buffer below owns all bytes the returned pointers address.
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is `size` bytes and the API copies the structure and its
+    // referenced data into that buffer.
+    let copied = unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            buf.as_mut_ptr() as *mut _,
+            &mut size,
+        )
+    };
+    if copied == 0 {
+        return Err("signer info not readable".to_string());
+    }
+    let head_at = std::mem::offset_of!(CMSG_SIGNER_INFO, Issuer);
+    let head_len = std::mem::size_of::<SignerIssuerAndSerial>();
+    if (size as usize) < head_at + head_len {
+        return Err("signer info truncated".to_string());
+    }
+    // SAFETY: `buf` holds `size` bytes and the read is bounded by the check
+    // above; the copied blob pointers address bytes inside `buf`, which
+    // outlives the certificate lookup below.
+    let head =
+        unsafe { ptr::read_unaligned(buf.as_ptr().add(head_at) as *const SignerIssuerAndSerial) };
+    let mut lookup: CERT_INFO = unsafe { std::mem::zeroed() };
+    lookup.Issuer = head.issuer;
+    lookup.SerialNumber = head.serial;
+
+    // SAFETY: `store` is live per the caller contract, `lookup` only borrows
+    // `buf`, and the returned certificate context is freed before returning.
+    let cert = unsafe {
+        CertFindCertificateInStore(
+            store,
+            PKCS_7_ASN_ENCODING | X509_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            &lookup as *const CERT_INFO as *const core::ffi::c_void,
+            ptr::null(),
+        )
+    };
+    if cert.is_null() {
+        return Err("signing certificate not present in the signature".to_string());
+    }
+    let identity = unsafe { cert_subject_attributes(cert) };
+    // SAFETY: `cert` came from CertFindCertificateInStore and is not used
+    // after this call.
+    unsafe { CertFreeCertificateContext(cert as *const CERT_CONTEXT) };
+    identity
+}
+
+/// Common name and organization of a certificate context's subject.
+///
+/// SAFETY: `cert` must be a live certificate context that is not freed until
+/// this call returns.
+unsafe fn cert_subject_attributes(
+    cert: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT,
+) -> Result<(Option<String>, Option<String>), String> {
+    // SAFETY: both calls inherit the caller contract that `cert` stays live
+    // until this function returns.
+    let common_name = unsafe { cert_subject_attribute(cert, OID_RDN_COMMON_NAME) };
+    let organization = unsafe { cert_subject_attribute(cert, OID_RDN_ORGANIZATION) };
+    if common_name.is_none() && organization.is_none() {
+        return Err("subject attributes not readable".to_string());
+    }
+    Ok((common_name, organization))
+}
+
+/// One subject attribute of a certificate, named by its OID.
+///
+/// SAFETY: `cert` must be a live certificate context; `oid` must be a
+/// NUL-terminated ASCII OID string as the API requires.
+unsafe fn cert_subject_attribute(
+    cert: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT,
+    oid: &std::ffi::CStr,
+) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_ATTR_TYPE, CertGetNameStringW};
+
+    // Two-phase call: a null buffer asks for the required length, including
+    // the terminating NUL. Zero means the attribute is not present.
+    let need = unsafe {
+        CertGetNameStringW(
+            cert,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            oid.as_ptr() as *const core::ffi::c_void,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if need <= 1 || need > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; need as usize];
+    let written = unsafe {
+        CertGetNameStringW(
+            cert,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            oid.as_ptr() as *const core::ffi::c_void,
+            buf.as_mut_ptr(),
+            need,
+        )
+    };
+    if written == 0 || written > need {
+        return None;
+    }
+    // `written` includes the terminating NUL; an inner NUL truncates the
+    // value, which then cannot match the pinned identity.
+    let keep = (written - 1) as usize;
+    let end = buf[..keep].iter().position(|c| *c == 0).unwrap_or(keep);
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 /// Canonicalize returns verbatim `\\?\` paths; strip the prefix first or the
@@ -768,8 +1082,9 @@ fn verify_dll_path() -> Result<(), &'static str> {
             return Err("cannot canonicalize DLL path");
         }
     }
-    // Authenticode check via PowerShell Get-AuthenticodeSignature (cached until
-    // the next DLL reset).
+    // Authenticode check: chain validity via PowerShell
+    // Get-AuthenticodeSignature, then the vendor identity of the actual
+    // signer (cached until the next DLL reset).
     // Fail-closed: PowerShell missing, command failure, or unexpected output
     // all refuse the DLL. Developers with a self-signed test DLL must set
     // FRAMEWORK_ALLOW_UNSIGNED_PAWNIO=1 explicitly.
@@ -1025,7 +1340,9 @@ mod tests {
 
     #[test]
     fn run_command_with_timeout_captures_output() {
-        let mut command = std::process::Command::new(crate::util::system32_exe("cmd.exe"));
+        let mut command = std::process::Command::new(
+            crate::util::system32_exe("cmd.exe").expect("System32 must resolve on Windows"),
+        );
         command.args(["/c", "echo hello"]);
         let output =
             run_command_with_timeout(command, std::time::Duration::from_secs(5)).expect("run");
@@ -1190,5 +1507,120 @@ mod tests {
         assert_eq!(dll_path_policy(Some(elsewhere), None), Ok(()));
         let wrong = std::path::Path::new(r"\\?\D:\Other\PawnIO\evil.dll");
         assert_eq!(dll_path_policy(Some(wrong), None), Err("DLL path mismatch"));
+    }
+
+    #[test]
+    fn resolved_dll_path_ignores_the_program_files_environment_variable() {
+        // Direct evidence that the environment fallback is gone: a planted
+        // `<ProgramW6432>\PawnIO\PawnIOLib.dll` exists on disk (the old
+        // fallback would have returned it), and resolution must still ignore it.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let planted = dir.path().join("PawnIO");
+        std::fs::create_dir_all(&planted).expect("create planted dir");
+        std::fs::write(planted.join("PawnIOLib.dll"), b"not the real dll").expect("plant file");
+
+        let key = "ProgramW6432";
+        let guard = crate::util::env_lock();
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, dir.path()) };
+        let resolved = resolved_dll_path();
+        match previous {
+            Some(value) => unsafe { std::env::set_var(key, value) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+        drop(guard);
+
+        assert!(
+            !resolved.starts_with(dir.path()),
+            "environment-redirected Program Files was honoured: {resolved:?}"
+        );
+        assert_eq!(
+            resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase()),
+            Some("pawniolib.dll".to_string())
+        );
+    }
+
+    #[test]
+    fn signer_identity_matching_is_whole_attribute_only() {
+        // Exact pinned identity passes.
+        assert!(signer_identity_matches("namazso.eu", "namazso"));
+        // ASCII case is not something X.500 names can be relied on for.
+        assert!(signer_identity_matches("NAMAZSO.EU", "Namazso"));
+        // Suffix, prefix, embedded and padded spoofs must fail: only a whole
+        // attribute match counts.
+        assert!(!signer_identity_matches("namazso.eu.evil", "namazso"));
+        assert!(!signer_identity_matches("evil.namazso.eu", "namazso"));
+        assert!(!signer_identity_matches("namazso.eu.org", "namazso"));
+        assert!(!signer_identity_matches(" namazso.eu", "namazso"));
+        assert!(!signer_identity_matches("namazso.eu ", "namazso"));
+        assert!(!signer_identity_matches("namazso.e", "namazso"));
+        // Either attribute alone is not enough.
+        assert!(!signer_identity_matches(
+            "namazso.eu",
+            "Other Publisher GmbH"
+        ));
+        assert!(!signer_identity_matches("Some Other Name", "namazso"));
+        // An absent or empty subject is never a match.
+        assert!(!signer_identity_matches("", ""));
+    }
+
+    /// A Microsoft-signed system binary: valid chain, wrong publisher.
+    fn foreign_signed_system_file() -> Option<std::path::PathBuf> {
+        crate::util::system32_exe("kernel32.dll").filter(|p| p.is_file())
+    }
+
+    #[test]
+    fn valid_chain_from_a_foreign_publisher_is_refused() {
+        // "Chains to a trusted root" must not be enough: this file is signed
+        // by Microsoft, whose chain validates on every Windows install.
+        let Some(path) = foreign_signed_system_file() else {
+            eprintln!("skipping: no Microsoft-signed system binary found to test against");
+            return;
+        };
+        let (common_name, organization) = file_signer_identity(&path)
+            .unwrap_or_else(|e| panic!("{} should expose its signer: {e}", path.display()));
+        assert!(
+            !signer_identity_matches(
+                common_name.as_deref().unwrap_or_default(),
+                organization.as_deref().unwrap_or_default()
+            ),
+            "system file signer unexpectedly matches the pinned vendor: {common_name:?} / {organization:?}"
+        );
+        assert_eq!(check_signer_identity(&path), AuthenticodeOutcome::Invalid);
+        assert_ne!(
+            check_authenticode(&path),
+            AuthenticodeOutcome::Valid,
+            "a foreign-publisher file must never reach the accepted state"
+        );
+    }
+
+    #[test]
+    fn installed_pawnio_dll_passes_the_full_gate() {
+        // File-level signature verification of the installed release; no
+        // hardware is touched. A missing file is a reported skip, never a
+        // silent pass.
+        let path = resolved_dll_path();
+        if !path.is_file() {
+            eprintln!(
+                "skipping: PawnIO DLL not installed at {} - vendor identity path untested",
+                path.display()
+            );
+            return;
+        }
+        assert_eq!(
+            check_signer_identity(&path),
+            AuthenticodeOutcome::Valid,
+            "{} failed the vendor identity check",
+            path.display()
+        );
+        assert_eq!(
+            check_authenticode(&path),
+            AuthenticodeOutcome::Valid,
+            "{} failed the combined gate",
+            path.display()
+        );
     }
 }

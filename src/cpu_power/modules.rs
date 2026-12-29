@@ -219,7 +219,8 @@ fn invalidate_modules_version() {
 /// Tries to fetch latest release asset download URL directly via GitHub API.
 /// Returns Some(url) if API succeeds, else None to use version-constructed URL.
 pub(super) fn latest_modules_download_url() -> Option<String> {
-    let out = std::process::Command::new(crate::util::system32_exe("curl.exe"))
+    let curl = crate::util::system32_tool("curl.exe").ok()?;
+    let out = std::process::Command::new(curl)
         .args([
             "-s",
             "-L",
@@ -1271,9 +1272,13 @@ fn extract_staged_zip_inner(
     // Hold a read-only handle for the whole pre-list + extraction window; a
     // same-user process cannot swap the archive while tar is reading it.
     let _zip_lock = lock_zip(zip_tmp)?;
+    // Resolve the extraction tools once: if the system directory cannot be
+    // named, nothing is run and the staged archive is left untouched.
+    let tar_exe = crate::util::system32_tool("tar.exe")?;
+    let powershell = crate::util::powershell_tool()?;
 
     // 1. Pre-list members and reject traversal before extracting anything.
-    let list_out = std::process::Command::new(crate::util::system32_exe("tar.exe"))
+    let list_out = std::process::Command::new(&tar_exe)
         .args(["-tf", &zip_tmp.display().to_string()])
         .creation_flags(0x08000000)
         .output()
@@ -1298,7 +1303,7 @@ fn extract_staged_zip_inner(
             return Err(format!("archive contains unsafe path: {}", m));
         }
     }
-    let meta_out = std::process::Command::new(crate::util::system32_exe("tar.exe"))
+    let meta_out = std::process::Command::new(&tar_exe)
         .args(["-tvf", &zip_tmp.display().to_string()])
         .creation_flags(0x08000000)
         .output()
@@ -1331,7 +1336,7 @@ fn extract_staged_zip_inner(
     crate::system_info::create_protected_directory(&extract, false)
         .map_err(|e| format!("failed to create extraction directory: {e}"))?;
 
-    let mut tar_command = std::process::Command::new(crate::util::system32_exe("tar.exe"));
+    let mut tar_command = std::process::Command::new(&tar_exe);
     tar_command
         .args([
             "-xf",
@@ -1349,7 +1354,7 @@ fn extract_staged_zip_inner(
                 ps_escape(&zip_tmp.display().to_string()),
                 ps_escape(&extract.display().to_string())
             );
-            let mut ps_command = std::process::Command::new(crate::util::powershell_exe());
+            let mut ps_command = std::process::Command::new(&powershell);
             ps_command
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
                 .creation_flags(0x08000000);
@@ -1939,7 +1944,8 @@ pub fn download_and_extract_modules() -> Result<(), String> {
         zip = ps_escape(&zip_tmp.display().to_string()),
     );
 
-    let output = match std::process::Command::new(crate::util::powershell_exe())
+    let powershell = crate::util::powershell_tool()?;
+    let output = match std::process::Command::new(&powershell)
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1998,7 +2004,8 @@ fn try_curl_download(url: &str, dir: &ModulesDir, work: &StagingDir) -> Result<(
     }
     // Refuse oversized responses up front via Content-Length.
     let max_size = MAX_MODULES_ZIP_BYTES.to_string();
-    let curl_output = std::process::Command::new(crate::util::system32_exe("curl.exe"))
+    let curl = crate::util::system32_tool("curl.exe")?;
+    let curl_output = std::process::Command::new(curl)
         .args([
             "-L",
             "--fail",
@@ -2081,7 +2088,8 @@ pub fn pawnio_modules_version() -> String {
 /// Opens modules directory in Explorer (the dir actually in use, else target).
 pub fn open_modules_dir() -> Result<(), String> {
     let dir = ModulesDir::open()?;
-    std::process::Command::new(crate::util::system32_exe("explorer.exe"))
+    let explorer = crate::util::system32_tool("explorer.exe")?;
+    std::process::Command::new(explorer)
         .arg(dir.path())
         .spawn()
         .map_err(|e| e.to_string())?;

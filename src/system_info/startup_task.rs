@@ -330,7 +330,9 @@ pub(super) fn schtasks_output(args: &[&str]) -> Result<std::process::Output, Str
     use std::process::Stdio;
     // Own the arguments so nothing borrows the caller across the wait below.
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let mut cmd = std::process::Command::new(crate::util::system32_exe("schtasks.exe"));
+    // Task Scheduler registration/query must fail loudly rather than run a
+    // tool resolved from PATH or env: an unresolved System32 aborts here.
+    let mut cmd = std::process::Command::new(crate::util::system32_tool("schtasks.exe")?);
     cmd.args(&args);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

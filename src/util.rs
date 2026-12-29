@@ -37,26 +37,39 @@ pub fn monotonic_ms() -> u64 {
     start.elapsed().as_millis() as u64
 }
 
-/// Absolute path to an exe under %SystemRoot%\System32.
+/// Absolute path to an exe under `%SystemRoot%\System32`, or `None` when the
+/// OS cannot name the System32 directory.
 ///
 /// An elevated process must never resolve system tools from PATH or from
 /// attacker-controlled env: any user-writable directory earlier in PATH
 /// would win the lookup, and a spoofed SystemRoot would redirect every
-/// tool. Prefer the OS-known System32 directory; env is only a fallback
-/// and the result is validated to end in System32\<name>.
+/// tool. The OS-known System32 directory is therefore the only source and
+/// the result is validated to be that directory. There is no environment
+/// fallback and no hard-coded drive: a caller that gets `None` must fail its
+/// own operation, not guess a path.
 /// (winget is intentionally excluded: it is a store-managed execution
 /// alias with a versioned path, not a System32 binary.)
-pub fn system32_exe(name: &str) -> std::path::PathBuf {
-    // Prefer the OS API over env: GetSystemDirectoryW cannot be spoofed
-    // via SystemRoot like getenv can.
-    if let Some(dir) = windows_system32_dir() {
-        return dir.join(name);
+pub fn system32_exe(name: &str) -> Option<std::path::PathBuf> {
+    // The only accepted source: GetSystemDirectoryW, which cannot be
+    // spoofed through the environment the way getenv would allow.
+    system32_exe_in(windows_system32_dir().as_deref(), name)
+}
+
+/// Pure half of [`system32_exe`]: takes the already-resolved System32
+/// directory (or `None` when the OS query failed) and joins the tool name.
+/// Split out so the failure half is unit-testable without touching any
+/// global state, and so no path through it can read an environment variable.
+fn system32_exe_in(dir: Option<&std::path::Path>, name: &str) -> Option<std::path::PathBuf> {
+    let dir = dir?;
+    // Sanity: must be a System32 directory or refuse.
+    if !dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("System32"))
+    {
+        return None;
     }
-    tracing::warn!("GetSystemDirectoryW failed, falling back to SystemRoot env (spoofable)");
-    let root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(name)
+    Some(dir.join(name))
 }
 
 fn windows_system32_dir() -> Option<std::path::PathBuf> {
@@ -72,28 +85,38 @@ fn windows_system32_dir() -> Option<std::path::PathBuf> {
         )
     };
     if len == 0 || (len as usize) >= buf.len() {
+        tracing::warn!("GetSystemDirectoryW failed; system tool callers must fail closed");
         return None;
     }
     let os = std::ffi::OsString::from_wide(&buf[..len as usize]);
-    let dir = std::path::PathBuf::from(os);
-    // Sanity: must end in System32 (case-insensitive) or refuse.
-    if dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("System32"))
-    {
-        Some(dir)
-    } else {
-        None
-    }
+    Some(std::path::PathBuf::from(os))
 }
 
-/// Absolute path to Windows PowerShell 5.1. Note it does NOT live in the
-/// System32 root but in WindowsPowerShell\v1.0: pinning a bare
-/// "powershell.exe" under System32 breaks the call, and fail-closed
-/// checks (e.g. Authenticode) then refuse to run at all.
-pub fn powershell_exe() -> std::path::PathBuf {
+/// Absolute path to Windows PowerShell 5.1, or `None` when the System32
+/// directory cannot be resolved and PowerShell-dependent work must fail
+/// closed. Note it does NOT live in the System32 root but in
+/// WindowsPowerShell\v1.0: pinning a bare "powershell.exe" under System32
+/// breaks the call, and fail-closed checks (e.g. Authenticode) then refuse
+/// to run at all.
+pub fn powershell_exe() -> Option<std::path::PathBuf> {
     system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// [`system32_exe`] with the `String` error flavor the command-running paths
+/// use, so an unresolved System32 becomes an explicit operation failure rather
+/// than a silently wrong or guessed path.
+pub fn system32_tool(name: &str) -> Result<std::path::PathBuf, String> {
+    system32_exe(name).ok_or_else(|| {
+        format!("cannot resolve {name}: the system directory could not be determined")
+    })
+}
+
+/// [`powershell_exe`] with the `String` error flavor.
+pub fn powershell_tool() -> Result<std::path::PathBuf, String> {
+    powershell_exe().ok_or_else(|| {
+        "cannot resolve Windows PowerShell: the system directory could not be determined"
+            .to_string()
+    })
 }
 
 /// Hard cap for config/BIOS snapshots; both are small TOML documents. The
@@ -221,10 +244,21 @@ where
     }
 }
 
+/// Serializes tests that mutate the process environment.
+///
+/// `std::env::set_var` is `unsafe` because another thread reading the
+/// environment at the same time is a data race; the tests below that need a
+/// spoofed value hold this lock for the whole set/call/restore window and
+/// never spawn work that reads env while holding it.
+#[cfg(test)]
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn current_time_ms_returns_positive_value() {
         let ts = current_time_ms();
@@ -237,9 +271,69 @@ mod tests {
         // (powershell.exe is NOT in the System32 root, which once broke
         // the Authenticode check and fail-closed refused the PawnIO DLL).
         for name in ["schtasks.exe", "curl.exe", "tar.exe"] {
-            assert!(system32_exe(name).exists(), "{name} missing");
+            assert!(
+                system32_exe(name).is_some_and(|p| p.exists()),
+                "{name} missing"
+            );
         }
-        assert!(powershell_exe().exists(), "powershell missing");
+        assert!(
+            powershell_exe().is_some_and(|p| p.exists()),
+            "powershell missing"
+        );
+    }
+
+    #[test]
+    fn system32_exe_in_refuses_when_the_os_query_failed() {
+        // The failure half of the OS query: no path may be invented, so the
+        // caller is handed None and must fail its own operation.
+        assert_eq!(system32_exe_in(None, "schtasks.exe"), None);
+    }
+
+    #[test]
+    fn system32_exe_in_refuses_non_system32_directories() {
+        let ok = std::path::Path::new(r"C:\Windows\System32");
+        assert_eq!(
+            system32_exe_in(Some(ok), "curl.exe"),
+            Some(std::path::PathBuf::from(r"C:\Windows\System32\curl.exe"))
+        );
+        // Case-insensitive directory name is still System32.
+        let upper = std::path::Path::new(r"C:\WINDOWS\SYSTEM32");
+        assert!(system32_exe_in(Some(upper), "curl.exe").is_some());
+        // Anything else (spoofed/redirected OS answer) is refused.
+        assert_eq!(
+            system32_exe_in(Some(std::path::Path::new(r"C:\Temp")), "curl.exe"),
+            None
+        );
+        assert_eq!(
+            system32_exe_in(
+                Some(std::path::Path::new(r"C:\Windows\SysWOW64")),
+                "curl.exe"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn system32_exe_ignores_a_spoofed_system_root() {
+        // With SystemRoot pointing somewhere else, a working OS query still
+        // wins and a failed one still yields None: the env value is never
+        // read, so it cannot redirect system tool resolution.
+        let key = "SystemRoot";
+        let guard = env_lock();
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, r"C:\NotWindows") };
+        let resolved = system32_exe("where.exe");
+        match previous {
+            Some(v) => unsafe { std::env::set_var(key, v) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+        drop(guard);
+        let path = resolved.expect("OS-known System32 must resolve on Windows");
+        assert!(
+            !path.starts_with(r"C:\NotWindows"),
+            "SystemRoot env leaked into resolution: {path:?}"
+        );
+        assert!(path.exists(), "resolved tool missing: {path:?}");
     }
 
     #[test]
