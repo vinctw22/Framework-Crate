@@ -98,10 +98,11 @@ fn parse_charge_limit_arg(args: &[String]) -> ChargeLimitArg {
 /// `handover.log` lives under ProgramData: the handover runs as SYSTEM and
 /// must not write into a user-writable profile directory. Users keep read
 /// access through the DACL applied by `ensure_handover_log_dir`, so the
-/// trace stays verifiable. The chain (ProgramData, else trace-only temp)
+/// trace stays verifiable. The chain (ProgramData, else the temp directory)
 /// is the one shared with the app-side status reader
 /// ([`crate::handover_status::handover_log_dir`]), so writer and reader can
-/// never resolve different locations.
+/// never resolve different locations; the flag tells both sides which one
+/// they got, and neither side writes to the unprotected one.
 fn log_path_for() -> (PathBuf, bool) {
     let (dir, protected) =
         crate::handover_status::handover_log_dir(std::env::var_os("ProgramData"));
@@ -184,14 +185,16 @@ fn log_file_is_plain(path: &Path) -> Result<bool, String> {
 }
 
 /// Append-only trace. Disabled when the log directory cannot be secured, so a
-/// pre-created junction is never followed by the SYSTEM process.
+/// pre-created junction is never followed by the SYSTEM process, and disabled
+/// outright when the directory chain resolves unprotected, so that process
+/// never creates anything in user-writable space.
 #[derive(Clone)]
 struct Trace {
     path: Option<PathBuf>,
     /// Whether the accepted directory came through the protected
-    /// (ProgramData) chain with hardening applied, not the trace-only
-    /// fallback. Gates [`Trace::status_writer`]; see its doc for why the
-    /// fallback must stay trace-only.
+    /// (ProgramData) chain with hardening applied. Gates
+    /// [`Trace::status_writer`]; see its doc for why the status channel is
+    /// limited to that directory.
     protected: bool,
 }
 
@@ -205,7 +208,19 @@ impl Trace {
                     false
                 }
             },
-            Some(dir) => std::fs::create_dir_all(dir).is_ok(),
+            // Unprotected chain resolution (no `ProgramData`): this would be
+            // a SYSTEM process creating the log directory and appending a
+            // file inside user-writable space, and none of the gates below
+            // is a real audit there — they judge one file against a
+            // directory any unprivileged account can plant entries in, and
+            // they cannot run at all before the file exists. A debug aid is
+            // not worth that footprint, so the branch is refused before
+            // anything is created, following the same rule as a rejected
+            // gate: no trace, nothing written, quiet, exit code untouched.
+            Some(_) => {
+                eprintln!("handover: no protected log directory; trace disabled");
+                false
+            }
             None => false,
         };
         // A pre-created file may still be a symlink/hardlink or carry a
@@ -275,12 +290,13 @@ impl Trace {
     /// hardening, plain-file check, ACL audit) are what the status file
     /// relies on, and the app-side reader resolves the file under
     /// ProgramData and refuses user-owned locations at its own ACL gate.
-    /// A trace-only fallback directory (no ProgramData: temp) therefore
-    /// gets no status file: writing there would leave a SYSTEM-owned artifact in user-writable space that the reader can
-    /// never accept, a feedback channel that looks wired but is silently
-    /// dead. The fallback run disables the writer exactly like a rejected
-    /// directory gate (disabled writer, quiet, exit code untouched); its
-    /// trace keeps writing as before.
+    /// An unprotected resolution gets no status file either: writing there
+    /// would leave a SYSTEM-owned artifact in user-writable space that the
+    /// reader no longer even resolves, a feedback channel that looks wired
+    /// but is silently dead. [`Trace::open`] already disables the whole trace
+    /// on that branch, so this filter is only the second layer: even a trace
+    /// constructed without going through those gates gets a disabled writer
+    /// (quiet, exit code untouched).
     fn status_writer(&self) -> StatusWriter {
         StatusWriter::new(
             self.path
@@ -970,32 +986,50 @@ mod tests {
     /// The status reader must resolve the very directory the trace writer
     /// picked, on every branch of the shared chain — a divergence would
     /// silently break the startup feedback loop (the writer's record lands
-    /// where no reader ever looks). Pure path resolution, no file touches.
+    /// where no reader ever looks). Both sides restrict the channel to the
+    /// protected branch, so the pin goes both ways: protected resolutions
+    /// match exactly, and an unprotected chain leaves the reader with no
+    /// path at all (the writer disabled its whole trace there, so there is
+    /// nothing to read either). Pure path resolution, no file touches.
     #[test]
     fn writer_and_reader_resolve_the_same_log_chain() {
-        let (log_path, _) = log_path_for();
-        let status =
-            crate::handover_status::status_file_path().expect("the reader always resolves one");
-        assert_eq!(
-            log_path.parent(),
-            status.parent(),
-            "writer and reader resolved different directories"
-        );
+        let (log_path, protected) = log_path_for();
         assert_eq!(log_path.file_name().unwrap(), "handover.log");
-        assert_eq!(
-            status.file_name().unwrap(),
-            crate::handover_status::STATUS_FILE_NAME
-        );
+        match crate::handover_status::status_file_path() {
+            Some(status) => {
+                assert!(
+                    protected,
+                    "the reader resolved a path the writer's chain does not protect"
+                );
+                assert_eq!(
+                    log_path.parent(),
+                    status.parent(),
+                    "writer and reader resolved different directories"
+                );
+                assert_eq!(
+                    status.file_name().unwrap(),
+                    crate::handover_status::STATUS_FILE_NAME
+                );
+            }
+            None => assert!(
+                !protected,
+                "a protected writer must still have a reader on the other end"
+            ),
+        }
     }
 
-    /// The no-ProgramData fallback keeps tracing but must never get a
-    /// status file: the app-side reader only resolves and trusts the
-    /// protected location, so a file written to the fallback is silent
-    /// feedback loss plus a SYSTEM-owned artifact in user-writable space.
-    /// Zero file touch — not even a temp file — and the trace itself
-    /// stays usable there.
+    /// The no-ProgramData branch writes nothing at all. The app-side reader
+    /// only resolves and trusts the protected location, so a record in the
+    /// fallback was always silent feedback loss, and the log beside it would
+    /// be a SYSTEM-created directory and file inside user-writable space —
+    /// a footprint no gate can meaningfully audit, because the plain-file
+    /// and ACL checks judge one file against a directory any unprivileged
+    /// account can plant entries in, and neither can run before that file
+    /// exists. The branch is refused before anything is created: no
+    /// directory, no log file, no status file, and the disabled writer still
+    /// reports success so the run's exit path stays untouched.
     #[test]
-    fn status_writer_disabled_for_unprotected_fallback_directory() {
+    fn unprotected_branch_creates_no_trace_and_no_status_file() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("fallback");
         let trace = Trace::open(nested.join("handover.log"), false);
@@ -1004,20 +1038,21 @@ mod tests {
             .write(HandoverOutcome::WriteFailed, "autofanctrl failed")
             .expect("a disabled writer still reports success");
         assert!(
-            !nested
-                .join(crate::handover_status::STATUS_FILE_NAME)
-                .exists(),
-            "the fallback directory must not receive a status file"
+            trace.path.is_none(),
+            "an unprotected resolution must not hand out a log path"
         );
-        let leftovers: Vec<_> = std::fs::read_dir(&nested).unwrap().collect();
         assert!(
-            leftovers.is_empty(),
-            "a disabled writer must not create anything: {leftovers:?}"
+            !trace.protected,
+            "an unprotected trace must not claim the protected flag"
         );
-        trace.line("handover: fallback trace still lands");
+        // Trace lines are no-ops from here on, so the branch leaves no
+        // SYSTEM footprint at all: not the directory, not the log, not a
+        // status file.
+        trace.line("handover: this line must never reach a file");
         assert!(
-            nested.join("handover.log").exists(),
-            "trace writing unchanged"
+            !nested.exists(),
+            "the unprotected branch must create neither the log directory nor \
+             any file inside it"
         );
     }
 

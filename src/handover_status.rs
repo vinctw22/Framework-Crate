@@ -43,11 +43,17 @@ pub(crate) const STATUS_FILE_NAME: &str = "handover_status.json";
 /// and this status file), shared by the write side (`handover::log_path_for`)
 /// and the read side ([`status_file_path`]): `%ProgramData%\framework-crate`
 /// when `ProgramData` resolves (the protected, hardened location), the temp
-/// directory otherwise (trace-only, never receives a status file). One
-/// function on both sides so writer and reader can never drift into
-/// different chains and silently break the feedback loop. Pure over the
-/// `ProgramData` value so tests pin the chain without touching the
-/// environment.
+/// directory otherwise (`protected == false`, a location no artifact of
+/// either kind is written to — see [`status_file_path_in`] and
+/// `handover::Trace::open`). One function on both sides so writer and reader
+/// can never drift into different chains and silently break the feedback
+/// loop. Pure over the `ProgramData` value so tests pin the chain without
+/// touching the environment.
+///
+/// The flag is a chain tag, not an ACL verdict: `true` means "the ProgramData
+/// branch", where the write side hardens the directory and both sides audit
+/// it, `false` means the temp branch, which neither side writes to or reads
+/// from any more. Callers keep applying their own gates on top.
 pub(crate) fn handover_log_dir(program_data: Option<std::ffi::OsString>) -> (PathBuf, bool) {
     match program_data {
         Some(base) => (PathBuf::from(base).join("framework-crate"), true),
@@ -615,8 +621,9 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
 }
 
 /// Reader half used at app startup. The path is resolved through the same
-/// [`handover_log_dir`] chain the writer uses (ProgramData, else temp), so
-/// reader and writer always resolve the same location.
+/// [`handover_log_dir`] chain the writer uses, restricted to the protected
+/// directory (see [`status_file_path_in`]), so reader and writer only ever
+/// agree on a location that both sides hardened.
 #[cfg(not(test))]
 pub(crate) fn read_failure() -> Option<HandoverStatus> {
     let path = status_file_path()?;
@@ -649,11 +656,31 @@ fn status_path_is_trusted(path: &Path) -> bool {
 
 /// Resolves the status file through the shared [`handover_log_dir`] chain —
 /// the exact directory the writer would have used, never interpolated from
-/// argv. Compiled in test builds too so the write side can pin the mirror
-/// against it (see `handover::tests`); resolving a path touches no file.
+/// argv — restricted to the protected directory, so an unprotected chain
+/// resolution returns `None` (see [`status_file_path_in`]). Compiled in test
+/// builds too so the write side can pin the mirror against it (see
+/// `handover::tests`); resolving a path touches no file.
 pub(crate) fn status_file_path() -> Option<PathBuf> {
-    let (dir, _) = handover_log_dir(std::env::var_os("ProgramData"));
-    Some(dir.join(STATUS_FILE_NAME))
+    status_file_path_in(std::env::var_os("ProgramData"))
+}
+
+/// [`status_file_path`] over an explicit `ProgramData` value (the same pure
+/// seam [`handover_log_dir`] exposes, so tests pin both branches without
+/// touching the environment) and with the location rule applied: the status
+/// channel exists only in the protected directory.
+///
+/// An unprotected resolution therefore yields no path at all. The temp
+/// fallback is a location any unprivileged account can create and populate,
+/// and the environment value the chain is built from is user-writable for a
+/// user-run process, so pointing it somewhere a file can be planted must
+/// never be enough to put text on the screen: without a protected directory
+/// there is no status channel, and the absence reads exactly like a run that
+/// never wrote one (quiet, no banner, nothing deleted). The ACL gate in
+/// [`status_path_is_trusted`] stays as the second, independent layer for the
+/// protected branch.
+fn status_file_path_in(program_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let (dir, protected) = handover_log_dir(program_data);
+    protected.then(|| dir.join(STATUS_FILE_NAME))
 }
 
 /// `Some` only for a stored failure outcome. Missing file, unreadable
@@ -718,18 +745,61 @@ mod tests {
     }
 
     /// The shared directory chain both sides resolve through: protected
-    /// ProgramData when present, temp (trace-only) otherwise. The write
-    /// side and the read side call this same function, so a chain change
-    /// can only happen to both at once; the cross-module mirror is pinned
-    /// in `handover::tests::writer_and_reader_resolve_the_same_log_chain`.
+    /// ProgramData when present, unprotected temp otherwise (which neither
+    /// side writes to or reads from). The write side and the read side call
+    /// this same function, so a chain change can only happen to both at
+    /// once; the cross-module mirror is pinned in
+    /// `handover::tests::writer_and_reader_resolve_the_same_log_chain`.
     #[test]
     fn handover_log_dir_chain_is_program_data_then_temp() {
         let (dir, protected) = handover_log_dir(Some(std::ffi::OsString::from("D:\\pd")));
         assert!(protected, "the ProgramData chain is the protected one");
         assert_eq!(dir, PathBuf::from("D:\\pd").join("framework-crate"));
         let (dir, protected) = handover_log_dir(None);
-        assert!(!protected, "the temp fallback is trace-only");
+        assert!(!protected, "the temp fallback is the unprotected branch");
         assert_eq!(dir, std::env::temp_dir());
+    }
+
+    /// The status channel exists in the protected directory only. An
+    /// unprotected resolution — the branch the chain reports when
+    /// `ProgramData` does not resolve, and the only one whose directory is
+    /// user-writable space — yields no path at all, so the reader has
+    /// nothing to open and cannot be pointed at a planted file; it reads
+    /// exactly like a run that never wrote a record. Because
+    /// [`status_file_path_in`] returns before building a path, this branch
+    /// touches no file and no directory by construction. The protected
+    /// branch's resolution is pinned alongside so the fix cannot quietly
+    /// delete the working channel, and the reader's own owner-plus-ACL gate
+    /// (see the `acl_gate_*` tests) stays the second layer there.
+    #[test]
+    fn status_channel_resolves_only_in_the_protected_branch() {
+        let base = std::ffi::OsString::from("D:\\pd");
+        assert_eq!(
+            status_file_path_in(Some(base.clone())),
+            Some(
+                PathBuf::from(base)
+                    .join("framework-crate")
+                    .join(STATUS_FILE_NAME)
+            ),
+            "the protected branch must still resolve the writer's sibling"
+        );
+        assert_eq!(
+            status_file_path_in(None),
+            None,
+            "the unprotected fallback must resolve to no path at all"
+        );
+        // The environment-driven entry point keeps the same branch rule.
+        if std::env::var_os("ProgramData").is_some() {
+            assert!(
+                status_file_path().is_some(),
+                "with a protected directory the channel stays wired"
+            );
+        } else {
+            assert!(
+                status_file_path().is_none(),
+                "without a protected directory there is no channel to read"
+            );
+        }
     }
 
     /// Older builds stored `ConfigMissing`/`ConfigInvalid` from the legacy
