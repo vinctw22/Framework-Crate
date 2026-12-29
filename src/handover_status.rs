@@ -27,9 +27,8 @@
 //! errors, unknown keys are ignored for forward compatibility. Every string
 //! the writer embeds passes [`sanitize_trace`] first (control chars, `"`
 //! and `\` removed, ≤ [`TRACE_MAX_CHARS`] chars), so the writer never needs
-//! JSON escaping and an attacker-influenced trace (the `handover.log` trace
-//! lines interpolate `--config` argv verbatim) cannot forge a JSON field or
-//! inject line breaks into the UI.
+//! JSON escaping and trace content (written by a SYSTEM process) can never
+//! forge a JSON field or inject line breaks into the UI.
 //! Free-form paths are never stored: only fixed category tags plus a
 //! sanitized one-line detail.
 
@@ -39,6 +38,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Status file name, resolved inside the `handover.log` directory by both
 /// writers (handover process) and readers (app startup).
 pub(crate) const STATUS_FILE_NAME: &str = "handover_status.json";
+
+/// Canonical directory chain for the handover artifacts (`handover.log`
+/// and this status file), shared by the write side (`handover::log_path_for`)
+/// and the read side ([`status_file_path`]): `%ProgramData%\framework-crate`
+/// when `ProgramData` resolves (the protected, hardened location), the temp
+/// directory otherwise (trace-only, never receives a status file). One
+/// function on both sides so writer and reader can never drift into
+/// different chains and silently break the feedback loop. Pure over the
+/// `ProgramData` value so tests pin the chain without touching the
+/// environment.
+pub(crate) fn handover_log_dir(program_data: Option<std::ffi::OsString>) -> (PathBuf, bool) {
+    match program_data {
+        Some(base) => (PathBuf::from(base).join("framework-crate"), true),
+        None => (std::env::temp_dir(), false),
+    }
+}
 
 /// Sanitized trace cap in characters. Long enough for one trace line's
 /// essence, short enough that the banner stays a single visual row.
@@ -58,10 +73,17 @@ pub(crate) enum HandoverOutcome {
     /// Nothing ran: another app instance or an active user session deferred
     /// the handover (exit stayed 0, but the threshold was never touched).
     Skipped,
-    /// `--config`/legacy run: the config file did not exist, so the charge
-    /// limit fell back to untouched (manual/legacy shapes only).
+    /// Legacy (kept for reading old status files, never produced again):
+    /// a manual/legacy run's config file did not exist, so the charge limit
+    /// fell back to untouched. Current builds never read a config file in
+    /// the headless mode, so this tag is only ever deserialized from status
+    /// files written by older releases.
     ConfigMissing,
-    /// Config load failed (corrupt/invalid), charge limit left untouched.
+    /// Legacy (kept for reading old status files, never produced again):
+    /// the config load failed (corrupt/invalid), charge limit left
+    /// untouched. Current builds never read a config file in the headless
+    /// mode, so this tag is only ever deserialized from status files
+    /// written by older releases.
     ConfigInvalid,
     /// An EC read-back did not return usable confirmation: the fan readback
     /// failed, or a charge-limit write landed but the EC did not confirm it
@@ -343,10 +365,10 @@ impl HandoverStatus {
 /// every failure branch inside it already emits a fixed trace prefix, so
 /// the wrapper in `handover::run_ec_phase` derives the outcome category
 /// from the line without the core knowing about it. Detail strings are
-/// fixed per category (never the raw line): trace lines for config misses
-/// interpolate the `--config` argv path, and that path must never reach
-/// the status file, sanitized or not. Success-shaped lines
-/// (`applied`/`ok`/`fan readback <rpms>`) map to `None`.
+/// fixed per category (never the raw line): legacy trace lines interpolated
+/// argv-derived paths, and no path may ever reach the status file.
+/// Success-shaped lines (`applied`/`ok`/`fan readback <rpms>`) map to
+/// `None`.
 pub(crate) fn classify_trace_line(line: &str) -> Option<(HandoverOutcome, &'static str)> {
     if let Some(rest) = line.strip_prefix("handover: charge limit ") {
         // "…% failed: {e}" vs "…% written, EC did not confirm: {reason}";
@@ -382,6 +404,10 @@ pub(crate) fn classify_trace_line(line: &str) -> Option<(HandoverOutcome, &'stat
             "fan readback returned no fans",
         ))
     } else if line.starts_with("handover: config file not found (") {
+        // Legacy line family: the headless core no longer emits these
+        // (it never reads a config file), so these arms classify wording
+        // only older builds wrote. Kept as a deliberate superset (see the
+        // one-way anchoring note in the tests).
         Some((
             HandoverOutcome::ConfigMissing,
             "config file not found; charge limit untouched",
@@ -588,10 +614,9 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     result
 }
 
-/// Reader half used at app startup. The path mirrors `handover::log_path_for(None)`:
-/// the file lives next to `handover.log`; without ProgramData, the config
-/// directory, then temp dir — the same fallback chain that put the log
-/// there, so reader and writer always resolve the same location.
+/// Reader half used at app startup. The path is resolved through the same
+/// [`handover_log_dir`] chain the writer uses (ProgramData, else temp), so
+/// reader and writer always resolve the same location.
 #[cfg(not(test))]
 pub(crate) fn read_failure() -> Option<HandoverStatus> {
     let path = status_file_path()?;
@@ -622,21 +647,12 @@ fn status_path_is_trusted(path: &Path) -> bool {
         && !crate::config::has_untrusted_modify_ace(path).unwrap_or(true)
 }
 
-/// Mirrors `log_path_for`'s directory resolution for the no-config case.
-/// Not a `--config` path, never interpolated from argv.
-#[cfg(not(test))]
-fn status_file_path() -> Option<PathBuf> {
-    if let Some(base) = std::env::var_os("ProgramData") {
-        return Some(
-            PathBuf::from(base)
-                .join("framework-crate")
-                .join(STATUS_FILE_NAME),
-        );
-    }
-    let dir = crate::config::config_path()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(std::env::temp_dir);
+/// Resolves the status file through the shared [`handover_log_dir`] chain —
+/// the exact directory the writer would have used, never interpolated from
+/// argv. Compiled in test builds too so the write side can pin the mirror
+/// against it (see `handover::tests`); resolving a path touches no file.
+pub(crate) fn status_file_path() -> Option<PathBuf> {
+    let (dir, _) = handover_log_dir(std::env::var_os("ProgramData"));
     Some(dir.join(STATUS_FILE_NAME))
 }
 
@@ -644,7 +660,10 @@ fn status_file_path() -> Option<PathBuf> {
 /// (reparse/oversized/access denied), non-UTF-8, corrupt JSON, and stored
 /// `Success` or `Skipped` all yield `None` — quiet ignore, the file is
 /// never deleted. (`Skipped` is never written by current builds; files
-/// from older builds must not show a banner either.) This is the parse
+/// from older builds must not show a banner either.) The legacy
+/// `ConfigMissing`/`ConfigInvalid` tags are never written by current
+/// builds either, but a stored one still surfaces: the failure it records
+/// really happened and left the charge limit untouched. This is the parse
 /// core; the reader-side ACL gate lives in [`read_failure`], split so
 /// tests drive parsing without touching the real ProgramData file.
 fn read_failure_at(path: &Path) -> Option<HandoverStatus> {
@@ -696,6 +715,50 @@ mod tests {
         }
         assert_eq!(HandoverOutcome::parse("Bogus"), None);
         assert_eq!(HandoverOutcome::parse("success"), None, "tags are exact");
+    }
+
+    /// The shared directory chain both sides resolve through: protected
+    /// ProgramData when present, temp (trace-only) otherwise. The write
+    /// side and the read side call this same function, so a chain change
+    /// can only happen to both at once; the cross-module mirror is pinned
+    /// in `handover::tests::writer_and_reader_resolve_the_same_log_chain`.
+    #[test]
+    fn handover_log_dir_chain_is_program_data_then_temp() {
+        let (dir, protected) = handover_log_dir(Some(std::ffi::OsString::from("D:\\pd")));
+        assert!(protected, "the ProgramData chain is the protected one");
+        assert_eq!(dir, PathBuf::from("D:\\pd").join("framework-crate"));
+        let (dir, protected) = handover_log_dir(None);
+        assert!(!protected, "the temp fallback is trace-only");
+        assert_eq!(dir, std::env::temp_dir());
+    }
+
+    /// Older builds stored `ConfigMissing`/`ConfigInvalid` from the legacy
+    /// config read; current builds never write those tags, but files they
+    /// left behind must still parse and still surface (the recorded failure
+    /// really happened), exactly like the reader treated them before.
+    #[test]
+    fn legacy_config_outcomes_still_parse_and_still_surface() {
+        for outcome in [
+            HandoverOutcome::ConfigMissing,
+            HandoverOutcome::ConfigInvalid,
+        ] {
+            let status = HandoverStatus {
+                outcome,
+                timestamp_ms: 7,
+                pid: 3,
+                app_version: "0.9.13".to_string(),
+                trace: "stored by an older build".to_string(),
+            };
+            let parsed =
+                HandoverStatus::parse(&status.to_json()).expect("legacy tag must still parse");
+            assert_eq!(parsed.outcome, outcome);
+            let dir = tempfile::tempdir().unwrap();
+            let path = status_path(dir.path());
+            std::fs::write(&path, status.to_json()).unwrap();
+            let shown = read_failure_at(&path).expect("legacy failure must still surface");
+            assert_eq!(shown.outcome, outcome);
+            assert!(shown.banner_text().contains(outcome.as_str()));
+        }
     }
 
     #[test]
@@ -1143,7 +1206,7 @@ mod tests {
                 HandoverOutcome::ConfigInvalid,
             ),
             (
-                "handover: malformed --charge-limit argument; refusing the charge-limit write (no config fallback); fan handover continues",
+                "handover: malformed --charge-limit argument; refusing the charge-limit write; fan handover continues",
                 HandoverOutcome::ChargeLimitSkipped,
             ),
             (
@@ -1176,10 +1239,13 @@ mod tests {
         // empty fan list confirms nothing, and pinning it to `None` here
         // pinned a stored-Success-erases-an-earlier-failure behaviour.
         for line in [
-            "handover: start epoch_ms=1 pid=4 config=None charge_limit=Absent",
+            "handover: start epoch_ms=1 pid=4 charge_limit=Absent",
             "handover: autofanctrl ok (fan back to firmware)",
             "handover: fan readback Fan1=4500rpm, Fan2=4300rpm",
             "handover: charge limit 80% applied",
+            // Legacy bare/legacy runs leave the limit untouched; that is
+            // the designed outcome, not a banner.
+            "handover: no --charge-limit argument; charge limit untouched",
             "handover: steps completed before the panic: [autofanctrl]; not reached: []",
             "handover: done rc=0",
             "handover: another app instance is running; skipping",
@@ -1237,7 +1303,7 @@ mod tests {
         );
     }
 
-    // ---- F4 wording anchors, classifier side ----
+    // ---- Wording anchors, classifier side ----
 
     /// The `written, EC did not confirm` arm must be evaluated before the
     /// `% failed` arm so an Unverified reason that embeds the write arm's
@@ -1288,16 +1354,16 @@ mod tests {
         );
     }
 
-    /// Asymmetry declaration and reverse self-check: the F4 anchors pin one
-    /// direction only — every failure line the core emits must classify. The
-    /// converse (every classifier arm backing a currently emitted core line)
-    /// is deliberately NOT pinned: a stale arm degrades to dead code, never
-    /// to a silent banner, so the classifier may legitimately be a strict
-    /// superset. A ghost line the core no longer emits therefore keeps
-    /// classifying.
+    /// Asymmetry declaration and reverse self-check: the wording anchors pin
+    /// one direction only — every failure line the core emits must classify.
+    /// The converse (every classifier arm backing a currently emitted core
+    /// line) is deliberately NOT pinned: a stale arm degrades to dead code,
+    /// never to a silent banner, so the classifier may legitimately be a
+    /// strict superset. A ghost line the core no longer emits therefore
+    /// keeps classifying.
     #[test]
     fn ghost_wording_still_classifies_because_anchoring_is_one_way() {
-        let ghost = "handover: autofanctrl failed: retired wording 0xF40517";
+        let ghost = "handover: autofanctrl failed: retired wording 0xFEED0001";
         let (outcome, _detail) =
             classify_trace_line(ghost).expect("a stale arm must stay a superset, not a miss");
         assert_eq!(outcome, HandoverOutcome::WriteFailed, "{ghost}");
@@ -1305,7 +1371,7 @@ mod tests {
         // a superset case, not an unmirrored live line.
         let core_src = include_str!("handover.rs");
         assert!(
-            !core_src.contains("0xF40517"),
+            !core_src.contains("0xFEED0001"),
             "the ghost marker leaked into the core source; revisit the one-way note"
         );
     }

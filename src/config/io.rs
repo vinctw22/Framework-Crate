@@ -62,9 +62,9 @@ pub fn load() -> Result<Config, String> {
     load_from(&path)
 }
 
-/// Loads from an explicit path. Used by the headless `--handover` mode,
-/// where the default path would resolve against the SYSTEM profile instead
-/// of the user's config.
+/// Loads from an explicit path: the one resolution [`load`] just produced.
+/// Currently [`load`] is its only caller. The headless `--handover` mode
+/// never reaches config I/O at all (it opens no config file).
 pub fn load_from(path: &std::path::Path) -> Result<Config, String> {
     tracing::debug!("Loading config from: {}", path.display());
     if path.exists() {
