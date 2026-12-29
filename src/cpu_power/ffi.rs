@@ -792,11 +792,10 @@ fn check_signer_identity(p: &std::path::Path) -> AuthenticodeOutcome {
     if matched {
         return AuthenticodeOutcome::Valid;
     }
-    // The log keeps the file's own subject for forensics; the pinned identity
-    // stays in the source constant and never reaches UI-facing text.
-    warn!(
-        "PawnIO DLL signer identity mismatch (leaf subject CN={common_name:?}, O={organization:?})"
-    );
+    // The mismatch log names no attribute values: subject strings stay out of
+    // log files entirely; the pinned identity lives in the source constants
+    // only.
+    warn!("PawnIO DLL signer identity mismatch (leaf subject does not match the pinned vendor)");
     AuthenticodeOutcome::Invalid
 }
 
@@ -1587,7 +1586,7 @@ mod tests {
                 common_name.as_deref().unwrap_or_default(),
                 organization.as_deref().unwrap_or_default()
             ),
-            "system file signer unexpectedly matches the pinned vendor: {common_name:?} / {organization:?}"
+            "system file signer unexpectedly matches the pinned vendor"
         );
         assert_eq!(check_signer_identity(&path), AuthenticodeOutcome::Invalid);
         assert_ne!(
