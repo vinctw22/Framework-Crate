@@ -201,6 +201,21 @@ const BIDI_ISOLATE: (char, char) = ('\u{2066}', '\u{2069}');
 const ZERO_WIDTH: (char, char) = ('\u{200B}', '\u{200D}');
 /// Byte-order mark / zero-width no-break space.
 const ZERO_WIDTH_NO_BREAK_SPACE: char = '\u{FEFF}';
+/// Word joiner: renders invisibly while fusing the characters around it,
+/// so a banner can display text that differs from the stored string.
+const WORD_JOINER: char = '\u{2060}';
+/// Soft hyphen: invisible as stored, yet renderers may display a hyphen
+/// at a line-break opportunity — the displayed text likewise diverges
+/// from the actual string.
+const SOFT_HYPHEN: char = '\u{00AD}';
+/// Direction marks (LRM, RLM, ALM): a single mark locally reverses the
+/// surrounding flow of text, so the displayed order diverges from the
+/// actual string.
+const LEFT_TO_RIGHT_MARK: char = '\u{200E}';
+/// Right-to-left mark: see [`LEFT_TO_RIGHT_MARK`].
+const RIGHT_TO_LEFT_MARK: char = '\u{200F}';
+/// Arabic letter mark: see [`LEFT_TO_RIGHT_MARK`].
+const ARABIC_LETTER_MARK: char = '\u{061C}';
 
 /// Whether `ch` is an invisible formatting character beyond the C0/C1
 /// control ranges that [`char::is_control`] already covers — the strip
@@ -211,6 +226,11 @@ fn invisible_format_char(ch: char) -> bool {
         || (BIDI_ISOLATE.0..=BIDI_ISOLATE.1).contains(&ch)
         || (ZERO_WIDTH.0..=ZERO_WIDTH.1).contains(&ch)
         || ch == ZERO_WIDTH_NO_BREAK_SPACE
+        || ch == WORD_JOINER
+        || ch == SOFT_HYPHEN
+        || ch == LEFT_TO_RIGHT_MARK
+        || ch == RIGHT_TO_LEFT_MARK
+        || ch == ARABIC_LETTER_MARK
 }
 
 /// Sanitization chokepoint for every free-text string that may reach the
@@ -889,12 +909,13 @@ mod tests {
         // invisibly while changing how the visible text is laid out, so
         // the banner could be visually forged. Nothing but the visible
         // text may survive.
-        let hostile = "handover: charge limit \u{202E}0% applied\u{200B}\u{200C}\u{200D}\u{FEFF}\u{2066}ok\u{2069}";
+        let hostile = "handover: charge limit \u{202E}0% applied\u{200B}\u{200C}\u{200D}\u{FEFF}\u{2060}\u{00AD}\u{200E}\u{200F}\u{061C}\u{2066}ok\u{2069}";
         assert!(hostile.contains('\u{202E}'), "the probe must smuggle RLO");
         let out = sanitize_trace(hostile);
         for cp in [
             '\u{200B}', '\u{200C}', '\u{200D}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
-            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}', '\u{2060}',
+            '\u{00AD}', '\u{200E}', '\u{200F}', '\u{061C}',
         ] {
             assert!(!out.contains(cp), "U+{:04X} survived: {out}", cp as u32);
         }
