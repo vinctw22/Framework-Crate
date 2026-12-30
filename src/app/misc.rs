@@ -142,6 +142,12 @@ impl App {
                 Some(Task::none())
             }
             Message::StartupLaunchToggled(enabled) => {
+                if self.startup_launch_busy {
+                    // The Settings button is disabled while a request is in
+                    // flight; reject stray presses so one click can never
+                    // stack a second concurrent set_startup_launch.
+                    return Some(Task::none());
+                }
                 self.startup_launch_error = None;
                 if !self.startup_launch_supported && *enabled {
                     self.startup_launch_error = Some(
@@ -152,6 +158,9 @@ impl App {
                     return Some(Task::none());
                 }
                 self.startup_launch_touched = true;
+                self.startup_launch_busy = true;
+                let intent = self.startup_launch_intent.wrapping_add(1);
+                self.startup_launch_intent = intent;
                 self.mark_dirty();
                 let enabled = *enabled;
                 Some(Task::perform(
@@ -162,7 +171,7 @@ impl App {
                         )
                         .await
                         .unwrap_or_else(Err);
-                        Message::StartupLaunchSet(enabled, res)
+                        Message::StartupLaunchSet(intent, enabled, res)
                     },
                     |msg| msg,
                 ))
@@ -174,7 +183,25 @@ impl App {
                 }
                 Some(Task::none())
             }
-            Message::StartupLaunchSet(enabled, result) => {
+            Message::StartupLaunchSet(intent, enabled, result) => {
+                if *intent != self.startup_launch_intent {
+                    // A superseded completion: applying it would move the
+                    // toggle against the latest intent (and its error would
+                    // blame the newest request). Drop both outcomes; the
+                    // current intent still owns the busy latch.
+                    match &result {
+                        Ok(()) => warn!(
+                            "Ignoring stale startup launch success (intent {} of current {})",
+                            intent, self.startup_launch_intent
+                        ),
+                        Err(e) => warn!(
+                            "Ignoring stale startup launch failure (intent {} of current {}): {}",
+                            intent, self.startup_launch_intent, e
+                        ),
+                    }
+                    return Some(Task::none());
+                }
+                self.startup_launch_busy = false;
                 match result {
                     Ok(()) => self.startup_launch_enabled = *enabled,
                     Err(e) => {
@@ -425,5 +452,117 @@ impl App {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Settings button is disabled while a request runs; the handler
+    /// gate is the second layer, so a stray press must not start a new
+    /// request nor clear the error banner of the in-flight one.
+    #[test]
+    fn startup_launch_toggle_rejected_while_busy() {
+        let (mut app, _) = App::new(false);
+        app.startup_launch_supported = true;
+        app.handle_misc_message(&Message::StartupLaunchToggled(true));
+        assert!(app.startup_launch_busy, "toggle must latch busy in flight");
+        assert_eq!(app.startup_launch_intent, 1);
+        let (busy, intent, err) = (
+            app.startup_launch_busy,
+            app.startup_launch_intent,
+            app.startup_launch_error.clone(),
+        );
+        assert!(busy && intent == 1 && err.is_none());
+
+        app.handle_misc_message(&Message::StartupLaunchToggled(false));
+        assert_eq!(
+            app.startup_launch_intent, intent,
+            "rejected press must not bump intent"
+        );
+        assert!(
+            app.startup_launch_busy,
+            "rejected press must keep the busy latch"
+        );
+        assert_eq!(
+            app.startup_launch_error, err,
+            "rejected press must not touch the banner"
+        );
+    }
+
+    /// A completion may arrive after a newer intent superseded it (the
+    /// ordering bug this guard fixes): only the completion whose stamp is the
+    /// latest intent may touch state, so the final state equals the last
+    /// intent regardless of completion order.
+    #[test]
+    fn startup_launch_stale_completions_are_dropped() {
+        let (mut app, _) = App::new(false);
+        app.startup_launch_supported = true;
+        // Intent 1: ON, still in flight. State must not lead the completion.
+        app.handle_misc_message(&Message::StartupLaunchToggled(true));
+        assert!(!app.startup_launch_enabled);
+        // Forge the overlap the busy gate normally prevents: a second toggle
+        // while intent 1 is outstanding (e.g. a replayed or bypassed press).
+        app.startup_launch_busy = false;
+        app.handle_misc_message(&Message::StartupLaunchToggled(false));
+        assert_eq!(app.startup_launch_intent, 2);
+        assert!(app.startup_launch_busy);
+
+        // Intent 1's Ok arrives late: applying it would park the toggle at ON.
+        app.handle_misc_message(&Message::StartupLaunchSet(1, true, Ok(())));
+        assert!(
+            !app.startup_launch_enabled,
+            "stale Ok must not flip the newest intent"
+        );
+        assert!(
+            app.startup_launch_busy,
+            "stale completion must not clear the busy latch"
+        );
+
+        // Intent 1's Err arriving late must not blame the running request.
+        app.handle_misc_message(&Message::StartupLaunchSet(
+            1,
+            true,
+            Err("stale failure".to_string()),
+        ));
+        assert!(
+            app.startup_launch_error.is_none(),
+            "stale Err must not set the banner"
+        );
+        assert!(!app.startup_launch_enabled);
+
+        // The latest intent completes: final state equals the last intent.
+        app.handle_misc_message(&Message::StartupLaunchSet(2, false, Ok(())));
+        assert!(!app.startup_launch_enabled);
+        assert!(!app.startup_launch_busy);
+        assert!(app.startup_launch_error.is_none());
+    }
+
+    /// The newest completion failing is real: banner shows the error, the
+    /// toggle keeps its last good value, and the busy latch releases.
+    #[test]
+    fn startup_launch_latest_failure_keeps_state_and_clears_busy() {
+        let (mut app, _) = App::new(false);
+        app.startup_launch_supported = true;
+        app.handle_misc_message(&Message::StartupLaunchToggled(true));
+        app.handle_misc_message(&Message::StartupLaunchSet(1, true, Ok(())));
+        assert!(app.startup_launch_enabled);
+
+        app.handle_misc_message(&Message::StartupLaunchToggled(false));
+        app.handle_misc_message(&Message::StartupLaunchSet(
+            2,
+            false,
+            Err("registry write denied".to_string()),
+        ));
+        assert!(
+            app.startup_launch_enabled,
+            "failed toggle must keep the last good state"
+        );
+        assert_eq!(
+            app.startup_launch_error.as_deref(),
+            Some("registry write denied")
+        );
+        assert!(!app.startup_launch_busy);
     }
 }

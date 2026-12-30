@@ -161,7 +161,10 @@ pub enum Message {
     ThemeChanged(crate::style::ThemeId),
     TogglePortsDebug,
     StartupLaunchToggled(bool),
-    StartupLaunchSet(bool, Result<(), String>),
+    /// Completion of one `set_startup_launch` attempt. The first field is the
+    /// intent generation stamped at spawn time; completions whose generation
+    /// is not the latest are stale and must not change any startup state.
+    StartupLaunchSet(u64, bool, Result<(), String>),
     StartupLaunchQueried(bool),
     InstallPawnIO,
     PawnIOInstalled(Result<(), String>),
@@ -227,6 +230,13 @@ pub struct App {
     pub startup_launch_supported: bool,
     pub startup_launch_touched: bool,
     pub startup_launch_error: Option<String>,
+    /// A `set_startup_launch` request is in flight; the Settings buttons are
+    /// disabled and further toggles are rejected until it completes.
+    pub startup_launch_busy: bool,
+    /// Monotonic counter of startup-launch toggle requests. Only a
+    /// `StartupLaunchSet` completion whose stamp equals this value may
+    /// overwrite `startup_launch_enabled`; older stamps are discarded.
+    pub startup_launch_intent: u64,
     pub config_load_warning: Option<String>,
     /// Banner text for a failed sign-out `--handover` run, built
     /// once at startup from `handover_status.json` (missing/corrupt files
@@ -573,6 +583,8 @@ impl App {
             startup_launch_supported: crate::system_info::startup_launch_supported(),
             startup_launch_touched: false,
             startup_launch_error: None,
+            startup_launch_busy: false,
+            startup_launch_intent: 0,
             start_minimized,
             config_load_warning,
             handover_failure,

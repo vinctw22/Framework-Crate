@@ -159,15 +159,24 @@ pub(crate) fn view_settings(app: &App) -> Element<'_, Message> {
         iced::widget::Space::new().into()
     };
     let startup_button = if startup_supported {
-        button(text(if startup_enabled { "ON" } else { "OFF" }).size(FONT_BODY))
-            .on_press(Message::StartupLaunchToggled(!startup_enabled))
-            .style(move |theme, status| mode_style(theme, status, startup_enabled))
+        let btn = button(text(if startup_enabled { "ON" } else { "OFF" }).size(FONT_BODY))
+            .style(move |theme, status| mode_style(theme, status, startup_enabled));
+        // Disabled while a set request runs: a second press would otherwise
+        // stack on the in-flight schtasks write.
+        if app.startup_launch_busy {
+            btn
+        } else {
+            btn.on_press(Message::StartupLaunchToggled(!startup_enabled))
+        }
     } else if startup_enabled {
         // A stale task from an installed/custom-path copy can still be
         // removed from a portable build; only enabling is prohibited.
-        button(text("Remove task").size(FONT_BODY))
-            .on_press(Message::StartupLaunchToggled(false))
-            .style(btn_style)
+        let btn = button(text("Remove task").size(FONT_BODY)).style(btn_style);
+        if app.startup_launch_busy {
+            btn
+        } else {
+            btn.on_press(Message::StartupLaunchToggled(false))
+        }
     } else {
         button(text("Unavailable").size(FONT_BODY)).style(btn_style)
     };
