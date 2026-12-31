@@ -866,7 +866,7 @@ jobs:
           Copy-Item "winget-manifest\*" $target -Force -ErrorAction Stop
           git -C winget-pkgs add "manifests/f/FrameworkCrate/FrameworkCrate/$env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw "failed to stage the winget manifest" }
-          git -C winget-pkgs -c user.name=vinctw22 -c user.email=9475656+vinctw22@users.noreply.github.com commit -m "New version: FrameworkCrate.FrameworkCrate version $env:VERSION"
+          git -C winget-pkgs -c user.name=vinctw22 -c user.email=9475656+vinctw22@users.noreply.github.com commit -m "Update: FrameworkCrate.FrameworkCrate version $env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw "failed to commit the winget manifest" }
           git -C winget-pkgs push --force origin "HEAD:framework-crate-$env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw "failed to push the winget branch" }
@@ -876,6 +876,8 @@ jobs:
           if ($existing) {
             Write-Output "Open PR #$existing updated."
           } else {
-            gh pr create --repo microsoft/winget-pkgs --base master --head "vinctw22:framework-crate-$env:VERSION" --title "New version: FrameworkCrate.FrameworkCrate version $env:VERSION" --body-file winget-pr.md
+            # Reaching here means the package already exists in winget-pkgs
+            # (the 404 lookup above exits early), so this is always an update PR.
+            gh pr create --repo microsoft/winget-pkgs --base master --head "vinctw22:framework-crate-$env:VERSION" --title "Update: FrameworkCrate.FrameworkCrate version $env:VERSION" --body-file winget-pr.md
             if ($LASTEXITCODE -ne 0) { throw "failed to create the winget PR" }
           }
