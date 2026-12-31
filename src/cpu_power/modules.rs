@@ -1448,21 +1448,21 @@ fn verify_staged_modules(dir: &std::fs::File) -> Result<(), String> {
 
 /// Replaces the three module files as one recoverable batch.
 ///
-/// Old files are renamed to `.bak-<nonce>` before any new file is installed.
+/// Old files are renamed to `.bak-<uniqueness_tag>` before any new file is installed.
 /// If any copy or rename fails, installed files are removed and the backups
 /// are restored. All child I/O is relative to the pinned source/destination
 /// directory handles, so a pathname swap after verification cannot redirect
 /// the promotion. This avoids the previous partial-promote state where a
 /// failure on the second/third file left a mixed module set.
 fn promote_modules(src: &std::fs::File, dst: &std::fs::File) -> Result<(), String> {
-    let nonce = format!(
+    let uniqueness_tag = format!(
         "{}-{}",
         std::process::id(),
         PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let mut backups: Vec<(String, String)> = Vec::new();
     for name in REQUIRED_MODULES {
-        let backup = format!("{name}.bak-{nonce}");
+        let backup = format!("{name}.bak-{uniqueness_tag}");
         match open_relative_for_rename(dst, name) {
             Ok(target) => {
                 if let Err(e) = rename_relative_handle(&target, dst, &backup) {
@@ -1483,7 +1483,7 @@ fn promote_modules(src: &std::fs::File, dst: &std::fs::File) -> Result<(), Strin
 
     let mut installed: Vec<String> = Vec::new();
     for name in REQUIRED_MODULES {
-        if let Err(e) = promote_one(src, name, dst, &nonce) {
+        if let Err(e) = promote_one(src, name, dst, &uniqueness_tag) {
             rollback_promote(dst, &installed, &backups);
             return Err(format!("failed to promote {name}: {e}"));
         }
@@ -1525,7 +1525,7 @@ fn promote_one(
     src: &std::fs::File,
     name: &str,
     dst: &std::fs::File,
-    nonce: &str,
+    uniqueness_tag: &str,
 ) -> std::io::Result<()> {
     let mut source = open_regular_relative(
         src,
@@ -1545,7 +1545,9 @@ fn promote_one(
     // hardlink/symlink. Different-volume AppData needs a copy fallback.
     match rename_relative_handle(&source, dst, name) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(17) => copy_new_module(&mut source, dst, name, nonce),
+        Err(e) if e.raw_os_error() == Some(17) => {
+            copy_new_module(&mut source, dst, name, uniqueness_tag)
+        }
         Err(e) => Err(e),
     }
 }
@@ -1560,10 +1562,10 @@ fn copy_new_module(
     source: &mut std::fs::File,
     dest_dir: &std::fs::File,
     target_name: &str,
-    nonce: &str,
+    uniqueness_tag: &str,
 ) -> std::io::Result<()> {
     for attempt in 0..8 {
-        let temporary = format!("{target_name}.new-{nonce}-{attempt}");
+        let temporary = format!("{target_name}.new-{uniqueness_tag}-{attempt}");
         let mut output = match relative_open(
             dest_dir,
             &temporary,
@@ -1637,14 +1639,14 @@ fn write_integrity_marker_relative(
     hashes: &[(String, String)],
 ) -> Result<(), String> {
     use std::io::Write;
-    let nonce = format!(
+    let uniqueness_tag = format!(
         "{}-{}",
         std::process::id(),
         PS_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
     let payload = integrity_marker_json(hashes);
     for attempt in 0..8 {
-        let temporary = format!("{MODULES_INTEGRITY_FILE}.tmp-{nonce}-{attempt}");
+        let temporary = format!("{MODULES_INTEGRITY_FILE}.tmp-{uniqueness_tag}-{attempt}");
         let mut output = match relative_open(
             dir,
             &temporary,
@@ -2698,7 +2700,7 @@ mod tests {
             std::fs::write(dir.path().join(name), format!("new-{name}")).unwrap();
         }
         // Leftovers shaped like interrupted `write_integrity_marker_relative`
-        // runs (same `{name}.tmp-{nonce}-{attempt}` shape, fake content).
+        // runs (same `{name}.tmp-{uniqueness_tag}-{attempt}` shape, fake content).
         let abandoned = [
             format!("{MODULES_INTEGRITY_FILE}.tmp-111-0"),
             format!("{MODULES_INTEGRITY_FILE}.tmp-222-1"),
