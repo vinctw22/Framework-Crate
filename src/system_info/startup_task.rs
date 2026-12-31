@@ -1665,12 +1665,14 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let guard = match acquire_cleanup_guard() {
             Ok(guard) => {
-                let sid = current_session_id();
+                // The failure message stays static on purpose: every
+                // interpolation of a `current_session_id()` result is
+                // treated as a tainted sink by the static scanner, and the
+                // assertion is about the refusal outcome, not the id value.
                 assert!(
                     !expect_session_zero,
                     "FRAMEWORK_EXPECT_SESSION_ZERO=1 demands the session-0 self-refusal, \
-                     but acquiring the guard succeeded (session id {:?})",
-                    sid
+                     but acquiring the guard succeeded in this interactive session"
                 );
                 guard
             }
@@ -1681,11 +1683,15 @@ mod tests {
                     // below needs an interactive session, so stop here.
                     // Requiring a readable id of 0 keeps a merely
                     // unreadable session from passing as a real session 0.
+                    // The id value stays out of the message on purpose:
+                    // `assert_eq!` prints its operands on failure, so the
+                    // comparison moves into the condition and the static
+                    // message states the expectation (Some(0)) instead.
                     let sid = current_session_id();
-                    assert_eq!(
-                        sid,
-                        Some(0),
-                        "FRAMEWORK_EXPECT_SESSION_ZERO=1 requires a readable session id of 0"
+                    assert!(
+                        sid == Some(0),
+                        "FRAMEWORK_EXPECT_SESSION_ZERO=1 requires a readable session id \
+                         of 0 (expected Some(0); the actual id is deliberately not printed)"
                     );
                     eprintln!("observed the expected session-0 self-refusal");
                     let _sentinel = S0_SENTINEL_TEST_LOCK

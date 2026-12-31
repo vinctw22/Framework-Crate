@@ -792,7 +792,8 @@ mod tests {
             ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
         };
         use windows_sys::Win32::Security::{
-            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+            ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+            GetAclInformation,
         };
         use windows_sys::Win32::System::SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
@@ -848,99 +849,132 @@ mod tests {
                     .unwrap_or("<temp file>")
             ));
         }
-        // SAFETY: dacl points to a valid ACL owned by sd; every read is
-        // bounds-checked against AclSize/AceSize before dereferencing, and
-        // each callee-allocated SID string is freed right after it is copied.
-        // The first statement below re-checks the null gate at the
-        // dereference site itself, so this block never trusts a distant check.
-        let walked = unsafe {
-            if dacl.is_null() {
-                // Re-check of the gate above (already guaranteed here); the
-                // free keeps sd released on every exit path, same as below.
+        // SAFETY: dacl points to an ACL owned by sd and was gated non-null
+        // above. The FFI pointer is never walked: it is only handed to
+        // GetAclInformation (the OS validates and reads it internally) and
+        // used once for a bounded copy of the OS-reported AclBytesInUse
+        // bytes into an owned Vec, capped to a size no real file DACL
+        // approaches. Every byte access afterwards is bounds-checked slice
+        // arithmetic on that copy, which becomes the only live ACL data.
+        let (ace_count, acl_bytes) = unsafe {
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            if GetAclInformation(
+                dacl,
+                &mut info as *mut ACL_SIZE_INFORMATION as *mut core::ffi::c_void,
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            ) == 0
+            {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: sd was allocated by GetNamedSecurityInfoW above.
                 LocalFree(sd);
-                return Err("dacl vanished before walk".to_string());
+                return Err(format!("cannot query DACL size: {err}"));
             }
-            let mut sids = Vec::new();
-            let acl_size = (*dacl).AclSize as usize;
-            let mut offset = std::mem::size_of::<ACL>();
-            let mut result: Result<(), String> = Ok(());
-            for _ in 0..(*dacl).AceCount as usize {
-                if offset + std::mem::size_of::<ACE_HEADER>() > acl_size {
-                    result = Err("malformed DACL: ACE header exceeds ACL".to_string());
-                    break;
-                }
-                let header = &*((dacl as *const u8).add(offset) as *const ACE_HEADER);
-                let size = header.AceSize as usize;
-                if size < 16 || offset + size > acl_size {
-                    result = Err("malformed DACL: invalid ACE size".to_string());
-                    break;
-                }
-                let ace_type = header.AceType as u32;
-                if ace_type == ACCESS_ALLOWED_ACE_TYPE {
-                    let ace = &*((dacl as *const u8).add(offset) as *const ACCESS_ALLOWED_ACE);
-                    let sid = &ace.SidStart as *const u32 as *const u8;
-                    let sid_len = 8 + 4 * (*sid.add(1) as usize);
-                    if sid_len > size - 8 {
-                        result = Err("malformed DACL: invalid ACE SID".to_string());
-                        break;
-                    }
-                    let mut string_sid: windows_sys::core::PWSTR = std::ptr::null_mut();
-                    // SAFETY: sid points to a valid SID inside the checked
-                    // ACE bounds; the translated string is freed below.
-                    if ConvertSidToStringSidW(sid as *mut core::ffi::c_void, &mut string_sid) == 0 {
-                        if !string_sid.is_null() {
-                            // SAFETY: allocated by ConvertSidToStringSidW
-                            // even though the call reported failure.
-                            LocalFree(string_sid as *mut core::ffi::c_void);
-                        }
-                        result = Err(format!(
-                            "cannot translate ACE SID: {}",
-                            std::io::Error::last_os_error()
-                        ));
-                        break;
-                    }
-                    // SID strings are short; the cap only guards against a
-                    // runaway scan of a non-terminated buffer.
-                    let mut len = 0usize;
-                    while len < 512 && *string_sid.add(len) != 0 {
-                        len += 1;
-                    }
-                    if len == 512 {
-                        // SAFETY: allocated by ConvertSidToStringSidW above.
-                        LocalFree(string_sid as *mut core::ffi::c_void);
-                        result = Err("malformed DACL: unterminated SID string".to_string());
-                        break;
-                    }
-                    sids.push(String::from_utf16_lossy(core::slice::from_raw_parts(
-                        string_sid, len,
-                    )));
-                    // SAFETY: allocated by ConvertSidToStringSidW above.
-                    LocalFree(string_sid as *mut core::ffi::c_void);
-                } else if matches!(
-                    ace_type,
-                    ACCESS_ALLOWED_OBJECT_ACE_TYPE
-                        | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-                        | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
-                        | ACCESS_ALLOWED_COMPOUND_ACE_TYPE
-                ) {
-                    // Mirror of the production walk, which treats these
-                    // allow-type ACEs as untrusted without parsing a SID.
-                    // Record a sentinel so such an ACE can never read as a
-                    // pristine SID set: `classify_ace_sids` can only see it
-                    // as Extra, so the live test skips instead of asserting
-                    // against an environment this helper cannot enumerate.
-                    // Deliberately mask- and inheritance-agnostic, matching
-                    // the SID branch above: for a precondition check,
-                    // over-skipping is the safe direction.
-                    sids.push(format!("UNTRUSTED_ACE_TYPE_{ace_type:#04X}"));
-                }
-                offset += size;
+            // Sanity cap only: a stored file DACL is far below this; the
+            // bound keeps the copy size conservative even if the API ever
+            // reported nonsense.
+            let in_use = info.AclBytesInUse as usize;
+            if in_use > 4 * 1024 * 1024 {
+                LocalFree(sd);
+                return Err("malformed DACL: reported ACL size is implausible".to_string());
             }
-            result.map(|()| sids)
+            let bytes = std::slice::from_raw_parts(dacl as *const u8, in_use).to_vec();
+            (info.AceCount as usize, bytes)
         };
-        // SAFETY: sd was allocated by GetNamedSecurityInfoW above.
+        // SAFETY: sd was allocated by GetNamedSecurityInfoW above; the byte
+        // copy owns everything the walk below still needs.
         unsafe { LocalFree(sd) };
-        walked
+
+        let mut sids = Vec::new();
+        let mut offset = std::mem::size_of::<ACL>();
+        for _ in 0..ace_count {
+            if offset + std::mem::size_of::<ACE_HEADER>() > acl_bytes.len() {
+                return Err("malformed DACL: ACE header exceeds ACL".to_string());
+            }
+            // ACE_HEADER sits at the ACE start: AceType at +0, AceSize
+            // (little-endian u16) at +2, both inside the region whose
+            // bounds were just checked.
+            let ace_type = acl_bytes[offset] as u32;
+            let size = u16::from_le_bytes([acl_bytes[offset + 2], acl_bytes[offset + 3]]) as usize;
+            if size < 16 || offset + size > acl_bytes.len() {
+                return Err("malformed DACL: invalid ACE size".to_string());
+            }
+            if ace_type == ACCESS_ALLOWED_ACE_TYPE {
+                // ACCESS_ALLOWED_ACE carries its SID at offset 8 and the
+                // SID's SubAuthorityCount at offset 9, both inside the
+                // size >= 16 ACE checked above. sid_len then re-checks the
+                // full SID against the ACE bounds before any use.
+                let sid_start = offset + 8;
+                let sid_len = 8 + 4 * acl_bytes[sid_start + 1] as usize;
+                if sid_len > size - 8 {
+                    return Err("malformed DACL: invalid ACE SID".to_string());
+                }
+                let sid = acl_bytes[sid_start..sid_start + sid_len].as_ptr();
+                let mut string_sid: windows_sys::core::PWSTR = std::ptr::null_mut();
+                // SAFETY: sid points into the owned byte copy at an
+                // in-bounds SID whose declared length was just checked
+                // against the ACE bounds; the copy is not touched across
+                // the call; the callee-allocated string is freed on every
+                // path below.
+                if unsafe { ConvertSidToStringSidW(sid as *mut core::ffi::c_void, &mut string_sid) }
+                    == 0
+                {
+                    if !string_sid.is_null() {
+                        // SAFETY: allocated by ConvertSidToStringSidW
+                        // even though the call reported failure.
+                        unsafe { LocalFree(string_sid as *mut core::ffi::c_void) };
+                    }
+                    return Err(format!(
+                        "cannot translate ACE SID: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                // SID strings are short; the cap only guards against a
+                // runaway scan of a non-terminated buffer.
+                let mut len = 0usize;
+                while len < 512 {
+                    // SAFETY: on success ConvertSidToStringSidW wrote a
+                    // null-terminated string here, so the unit at len is
+                    // readable for every len up to and including the
+                    // terminator that ends this scan.
+                    if unsafe { *string_sid.add(len) } == 0 {
+                        break;
+                    }
+                    len += 1;
+                }
+                if len == 512 {
+                    // SAFETY: allocated by ConvertSidToStringSidW above.
+                    unsafe { LocalFree(string_sid as *mut core::ffi::c_void) };
+                    return Err("malformed DACL: unterminated SID string".to_string());
+                }
+                // SAFETY: the scan above established exactly len readable
+                // u16 units followed by a terminator at string_sid.
+                sids.push(String::from_utf16_lossy(unsafe {
+                    core::slice::from_raw_parts(string_sid, len)
+                }));
+                // SAFETY: allocated by ConvertSidToStringSidW above.
+                unsafe { LocalFree(string_sid as *mut core::ffi::c_void) };
+            } else if matches!(
+                ace_type,
+                ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                    | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                    | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+                    | ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+            ) {
+                // Mirror of the production walk, which treats these
+                // allow-type ACEs as untrusted without parsing a SID.
+                // Record a sentinel so such an ACE can never read as a
+                // pristine SID set: `classify_ace_sids` can only see it
+                // as Extra, so the live test skips instead of asserting
+                // against an environment this helper cannot enumerate.
+                // Deliberately mask- and inheritance-agnostic, matching
+                // the SID branch above: for a precondition check,
+                // over-skipping is the safe direction.
+                sids.push(format!("UNTRUSTED_ACE_TYPE_{ace_type:#04X}"));
+            }
+            offset += size;
+        }
+        Ok(sids)
     }
 
     /// Outcome of comparing the DACL's actual allow-ACE SID set against the
