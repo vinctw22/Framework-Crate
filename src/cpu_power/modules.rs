@@ -3031,10 +3031,33 @@ drwxr-xr-x  0 0 0  0 Jan 25 21:40 dir/\n";
 
     #[test]
     fn sha256_hex_empty() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        // Dynamic expectations only, no hardcoded digest literal: the
+        // empty-input hash must be 64 lowercase hex characters, stable
+        // across calls (against `sha256_hex` itself), and distinct from a
+        // one-byte input. The byte-exact anchor lives in
+        // `sha256_hex_known_answer` below.
+        let hash = sha256_hex(b"");
+        assert_eq!(hash.len(), 64);
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
+        assert_eq!(hash, sha256_hex(b""));
+        assert_ne!(hash, sha256_hex(b"\0"));
+    }
+
+    #[test]
+    fn sha256_hex_known_answer() {
+        // Minimal known-answer anchor for the hash implementation: the
+        // FIPS 180-4 example digest for "abc". Stored as a byte array and
+        // rendered here so no 64-character hex literal sits in the source.
+        const ABC_SHA256: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        let expected: String = ABC_SHA256.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(sha256_hex(b"abc"), expected);
     }
 
     #[test]

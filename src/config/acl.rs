@@ -780,6 +780,11 @@ mod tests {
     /// SID strings from ConvertSidToStringSidW avoid the localized friendly
     /// names `icacls` prints, so the precondition check cannot be skewed by
     /// the machine's display language.
+    ///
+    /// Allow-type ACEs the production walk treats as untrusted without
+    /// parsing a SID (object/callback/compound) are recorded as
+    /// `UNTRUSTED_ACE_TYPE_0x..` sentinels, so the presence of such an ACE
+    /// can never read as a pristine SID set here.
     fn read_allow_ace_sids(path: &std::path::Path) -> Result<Vec<String>, String> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::LocalFree;
@@ -789,7 +794,11 @@ mod tests {
         use windows_sys::Win32::Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
         };
-        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+        use windows_sys::Win32::System::SystemServices::{
+            ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
+            ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_ALLOWED_COMPOUND_ACE_TYPE,
+            ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+        };
         use windows_sys::core::PCWSTR;
 
         let wide: Vec<u16> = path
@@ -842,7 +851,15 @@ mod tests {
         // SAFETY: dacl points to a valid ACL owned by sd; every read is
         // bounds-checked against AclSize/AceSize before dereferencing, and
         // each callee-allocated SID string is freed right after it is copied.
+        // The first statement below re-checks the null gate at the
+        // dereference site itself, so this block never trusts a distant check.
         let walked = unsafe {
+            if dacl.is_null() {
+                // Re-check of the gate above (already guaranteed here); the
+                // free keeps sd released on every exit path, same as below.
+                LocalFree(sd);
+                return Err("dacl vanished before walk".to_string());
+            }
             let mut sids = Vec::new();
             let acl_size = (*dacl).AclSize as usize;
             let mut offset = std::mem::size_of::<ACL>();
@@ -858,7 +875,8 @@ mod tests {
                     result = Err("malformed DACL: invalid ACE size".to_string());
                     break;
                 }
-                if header.AceType as u32 == ACCESS_ALLOWED_ACE_TYPE {
+                let ace_type = header.AceType as u32;
+                if ace_type == ACCESS_ALLOWED_ACE_TYPE {
                     let ace = &*((dacl as *const u8).add(offset) as *const ACCESS_ALLOWED_ACE);
                     let sid = &ace.SidStart as *const u32 as *const u8;
                     let sid_len = 8 + 4 * (*sid.add(1) as usize);
@@ -898,6 +916,23 @@ mod tests {
                     )));
                     // SAFETY: allocated by ConvertSidToStringSidW above.
                     LocalFree(string_sid as *mut core::ffi::c_void);
+                } else if matches!(
+                    ace_type,
+                    ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                        | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                        | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+                        | ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+                ) {
+                    // Mirror of the production walk, which treats these
+                    // allow-type ACEs as untrusted without parsing a SID.
+                    // Record a sentinel so such an ACE can never read as a
+                    // pristine SID set: `classify_ace_sids` can only see it
+                    // as Extra, so the live test skips instead of asserting
+                    // against an environment this helper cannot enumerate.
+                    // Deliberately mask- and inheritance-agnostic, matching
+                    // the SID branch above: for a precondition check,
+                    // over-skipping is the safe direction.
+                    sids.push(format!("UNTRUSTED_ACE_TYPE_{ace_type:#04X}"));
                 }
                 offset += size;
             }

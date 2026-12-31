@@ -1665,11 +1665,12 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let guard = match acquire_cleanup_guard() {
             Ok(guard) => {
+                let sid = current_session_id();
                 assert!(
                     !expect_session_zero,
                     "FRAMEWORK_EXPECT_SESSION_ZERO=1 demands the session-0 self-refusal, \
                      but acquiring the guard succeeded (session id {:?})",
-                    current_session_id()
+                    sid
                 );
                 guard
             }
@@ -1680,8 +1681,9 @@ mod tests {
                     // below needs an interactive session, so stop here.
                     // Requiring a readable id of 0 keeps a merely
                     // unreadable session from passing as a real session 0.
+                    let sid = current_session_id();
                     assert_eq!(
-                        current_session_id(),
+                        sid,
                         Some(0),
                         "FRAMEWORK_EXPECT_SESSION_ZERO=1 requires a readable session id of 0"
                     );
