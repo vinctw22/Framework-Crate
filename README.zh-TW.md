@@ -54,7 +54,7 @@
 - **即時遙測** — 即時溫度圖（可選 15/30/60 秒視窗，預設 30 秒）、各感測器彩色指示，標題列顯示風扇 RPM
 - **Misc 面板** — 相機／麥克風隱私開關狀態、鍵盤背光滑桿、指紋 LED 等級，以及依 PD 狀態推斷的 USB-C／HDMI／DP 連接埠分類
 - **CPU Power** — Intel：透過 PawnIO 讀寫 PL1/PL2（選用；模組下載由 PawnIO 驗證簽章）；可讀取時顯示 turbo 即時值（目前／上限 GHz）；第一次在 AC 下成功讀取時會儲存原廠限制供 `Reset` 使用。`Apply` 會把數值存進目前選取的 **AC** 或 **Battery** profile；About 頁的「Keep power limits applied」啟用時（設定會持久化），啟動與每次 AC↔電池切換都會套用對應 profile。寫入只走 MSR 0x610：官方 IntelMCHBAR 模組為唯讀，MMIO mirror 僅顯示、不寫入。寫入依機型上限（Laptop 12 → 40W、13 → 70W、16 → 100W、Desktop → 120W），啟用時需 ≥5W，且 PL1 ≤ PL2。**AMD（實驗性）**：RyzenSMU 卡片顯示 code name、SMU 版本，以及 PM table 的 STAPM／PPT Fast／PPT Slow／Tctl；AC／Battery profiles 與 keep-alive 行為與 Intel 相同。寫入需明確開啟實驗性選項，仍需社群實機驗證。
-- **About 頁面** — 硬體資訊（CPU、RAM、螢幕、BIOS、主機板版本）、PD 控制器韌體版本、軟體設定（poll 頻率、refresh 間隔、開機啟動、keep power limits applied）、GitHub 連結、手動下載網址的一鍵複製按鈕，以及第三方授權聲明
+- **About 頁面** — 硬體資訊（CPU、RAM、螢幕、BIOS、主機板版本）、PD 控制器韌體版本、軟體設定（poll 頻率、refresh 間隔、開機啟動、keep power limits applied）、GitHub 連結，以及第三方授權聲明
 - **設定備份** — 將設定匯出成檔案（原生存檔對話框、標記機型）並可匯入；嚴格驗證會拒絕未知欄位與版本不符，機型尺寸不同也會直接被拒絕
 - **系統匣** — 可最小化到系統匣；圖示右鍵選單（Show／Quit）與目前溫度 hover tooltip；Explorer 重啟後會自動恢復圖示
 - **開機啟動** — 註冊每位使用者的登入排程工作，讓系統匣程式在重新開機後回來。工作文件在程式內產生後交給 `schtasks /Create /XML`；重要設定（無執行時間限制、清除電池條件、失敗重啟）都有測試驗證，不需要提權
@@ -317,6 +317,7 @@ selected_sensors = []
 - 啟動、風扇模式變更與充電上限變更都會更新工作，程式搬移或上限改變後可自動修復；切換到 **Disabled** 會移除工作。捕捉到的上限是整台機器共用的：多使用者時以最近一次同步的 app 實例為準，SYSTEM 不會讀取任何使用者的設定檔。
 - 只有執行檔位於 Program Files，且 exe 與一路到 Program Files 根目錄的每個資料夾都沒有廣泛群組的寫入／刪除權限時才會註冊；ACL 查詢失敗一律視為不安全。SYSTEM 工作不得執行一般使用者可替換的執行檔；若程式從可攜資料夾執行，工作會靜默跳過（僅 debug log）。Debug 版可用 `FRAMEWORK_CONTROL_ALLOW_UNPROTECTED_HANDOVER=1` 略過此檢查；release 版會忽略該變數。
 - 交接會先偵測是否有另一個 Framework Crate 行程在任何 session 執行（包含快速切換使用者或 RDP 斷線的 session），有就跳過，避免覆蓋正在執行的程式。若行程列舉失敗，才退回只計入 `WTSActive` 工作階段的檢查。
+- 交接行程未能完成時，會在 `handover.log` 同目錄留下狀態記錄 `handover_status.json`，程式下次啟動時會顯示可關閉的警告橫幅——充電上限可能未套用，請先確認電池百分比再信任它。之後順利完成的交接會覆蓋該記錄，橫幅就不再出現；因偵測到執行中的程式而延後的行程不會動這個記錄，橫幅會持續顯示直到真正有一次交接完成。
 
 ## 日誌
 
