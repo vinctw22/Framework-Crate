@@ -13,6 +13,8 @@
 
 ## 下載
 
+安裝有兩條管道：用 [winget](https://learn.microsoft.com/windows/package-manager/) 執行 `winget install FrameworkCrate.FrameworkCrate`，或從 [GitHub Release](https://github.com/vinctw22/Framework-Crate/releases) 下載。winget 走的是同一支安裝程式，因此下面關於安裝程式的注意事項對兩種管道都適用。
+
 每個 [GitHub Release](https://github.com/vinctw22/Framework-Crate/releases) 都會附上安裝程式 `FrameworkCrate-Setup-<version>.exe` 與可攜版 `framework-crate.exe`。建議使用安裝程式：會為所有使用者安裝到 `C:\Program Files\Framework Crate`，自訂安裝目錄會被拒絕，之後可從 Windows 設定解除安裝。release notes 會列出該版本變更。
 
 執行安裝程式，或將可攜版 `.exe` 以管理員身分執行。PawnIO 為選用元件，只有 CPU Power 卡片需要；其他功能只要安裝 Framework EC 驅動即可運作。若要使用登出風扇交接或開機啟動，請使用安裝程式或把 exe 放在 Program Files；放在 Downloads／Desktop 的可攜版無法註冊這兩種排程工作。建置方式見 [release workflow](.github/workflows/ci.yml)。
@@ -386,7 +388,7 @@ CPU Power 區塊支援 **Intel**（透過 MSR 0x610 的 PL1/PL2）與 **AMD**（
 
 ### PawnIO module 簽章
 
-Framework Crate 會下載最新的官方 signed PawnIO Modules release，並由 PawnIO 在載入前驗證 module 簽章。App 不 pin 個別檔案 hash，因此 upstream 的 signed module 更新不需要重新發佈 Framework Crate。PawnIO 的 unrestricted developer build 會跳過簽章驗證；請使用官方 PawnIO build。
+Framework Crate 會下載最新的官方 signed PawnIO Modules release，並由 PawnIO 在載入前驗證 module 簽章。App 不 pin 個別檔案 hash，因此 upstream 的 signed module 更新不需要重新發佈 Framework Crate。PawnIO 的 unrestricted developer build 會跳過簽章驗證；請使用官方 PawnIO build。Framework Crate 對自己要載入的 PawnIO 函式庫另有閘門：`PawnIOLib.dll` 必須 Authenticode 簽章有效、出自官方 PawnIO 發行者，且位於其 Program Files 安裝位置才會被載入。這些檢查一律 fail closed：未簽署、由他人簽署、或被複製到別處的 DLL 一律拒絕；發行者輪換簽章憑證後，在新憑證獲得新版 Framework Crate 認可之前，DLL 會持續被拒絕。
 
 第一次在 AC 下成功的 RAPL 讀取也會把原廠限制持久化到 `bios_defaults.toml`（見設定）。`Reset` 會從該快照還原 MSR 值；MMIO mirror 唯讀且不會被更動。`Apply` 會把編輯值存進目前選取的 AC 或 Battery profile。程式會從 **MMIO mirror** 記錄各狀態的韌體功耗牆（設定中的 `ac_initial`／`battery_initial`），只在 mirror 數值變更時更新（例如 BIOS 更新後），並在沒有使用者 profile 時作為預設。這些擷取值只存在本機：設定匯出會省略、匯入會清除，讓接收機器記錄自己的值。About 頁的「Keep power limits applied」啟用時，對應 profile（或記錄的功耗牆）會在啟動、resume 後、每次 AC↔電池切換時套用一次，之後每 5 分鐘重送；開關會持久化。開關關閉時，AC→電池維持原本重置為 BIOS 預設的行為。若來源既沒有 profile 也沒有記錄的功耗牆，會退回該重置，而不是猜測數值。
 
